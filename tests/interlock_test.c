@@ -8,10 +8,18 @@
  * the loop. These tests pin the safety-relevant behavior:
  *
  *   - blocked until a switch device attaches and reports the loop closed;
- *   - an open loop sets the latch, a closed loop releases it;
+ *   - an open loop sets the latch, a closed loop releases it, and any
+ *     reading other than 0 is open;
  *   - losing the switch device (unobservable loop) re-blocks;
  *   - unrelated input events never touch the line;
- *   - the line is only written when the wanted level changes.
+ *   - the line is only written when the wanted level changes;
+ *   - each device keeps its own reading: one device open blocks, whatever
+ *     another reads, and an edge from a device that has detached counts
+ *     for nothing;
+ *   - a check against the device's own switch state blocks a loop that
+ *     opened with no event reaching the handler, and a check that finds the
+ *     two apart blocks until one finds them agreeing;
+ *   - only the machine's gpio-keys switch node is the switch device.
  *
  * Copyright 2020-2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -71,16 +79,18 @@ static void test_init_blocks(void)
 static void test_attach_reports_loop(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
 
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
   CHECK(drive_writes == 2);
 
+  struct cnc_interlock_dev b = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, true);
+  cnc_interlock_attach(&il, &b, true);
   CHECK(drive_level == 1);
   CHECK(drive_writes == 1);   /* already blocked: no second write */
 }
@@ -89,18 +99,36 @@ static void test_attach_reports_loop(void)
 static void test_events_follow_loop(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
 
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
   CHECK(drive_level == 1);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
   CHECK(drive_level == 0);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
   CHECK(drive_level == 1);
   CHECK(drive_writes == 5);   /* init, attach, open, closed, open */
+}
+
+/* The input core hands a handler the value a device reported, unchanged:
+ * any reading other than 0 is open, a 2 and a -1 included. */
+static void test_any_nonzero_reading_is_open(void)
+{
+  struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
+  reset_recorder();
+  cnc_interlock_init(&il, record_drive);
+  cnc_interlock_attach(&il, &a, false);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 2);
+  CHECK(drive_level == 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  CHECK(drive_level == 0);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, -1);
+  CHECK(drive_level == 1);
 }
 
 /* Attached with the loop already open (a Pro whose external chain is
@@ -108,11 +136,12 @@ static void test_events_follow_loop(void)
 static void test_open_at_boot(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, true);
+  cnc_interlock_attach(&il, &a, true);
   CHECK(drive_level == 1);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
   CHECK(drive_level == 0);
 }
 
@@ -120,22 +149,23 @@ static void test_open_at_boot(void)
 static void test_unrelated_events_ignored(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
-  cnc_interlock_event(&il, EV_SW, 3, 1);            /* doors */
-  cnc_interlock_event(&il, EV_SW, 4, 0);            /* hv_enable readback */
-  cnc_interlock_event(&il, EV_SW, 6, 1);            /* interlock_latch readback */
-  cnc_interlock_event(&il, EV_KEY, CNC_INTERLOCK_SW_CODE, 1);
-  cnc_interlock_event(&il, EV_SYN, 0, 0);
+  cnc_interlock_event(&il, &a, EV_SW, 3, 1);            /* doors */
+  cnc_interlock_event(&il, &a, EV_SW, 4, 0);            /* hv_enable readback */
+  cnc_interlock_event(&il, &a, EV_SW, 6, 1);            /* interlock_latch readback */
+  cnc_interlock_event(&il, &a, EV_KEY, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SYN, 0, 0);
   CHECK(drive_level == 0);
   CHECK(drive_writes == 2);
 
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
   CHECK(drive_level == 1);
-  cnc_interlock_event(&il, EV_SW, 3, 0);
-  cnc_interlock_event(&il, EV_KEY, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_event(&il, &a, EV_SW, 3, 0);
+  cnc_interlock_event(&il, &a, EV_KEY, CNC_INTERLOCK_SW_CODE, 0);
   CHECK(drive_level == 1);
   CHECK(drive_writes == 3);
 }
@@ -144,14 +174,15 @@ static void test_unrelated_events_ignored(void)
 static void test_no_redundant_writes(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_attach(&il, &a, false);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
   CHECK(drive_writes == 2);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
   CHECK(drive_writes == 3);
   CHECK(drive_level == 1);
 }
@@ -161,40 +192,115 @@ static void test_no_redundant_writes(void)
 static void test_detach_blocks(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
-  cnc_interlock_detach(&il);
+  cnc_interlock_detach(&il, &a);
   CHECK(drive_level == 1);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
   CHECK(drive_level == 1);            /* nobody attached: a stray "closed" cannot release */
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
   /* Detaching more times than attached never goes negative or releases. */
-  cnc_interlock_detach(&il);
-  cnc_interlock_detach(&il);
+  cnc_interlock_detach(&il, &a);
+  cnc_interlock_detach(&il, &a);
   CHECK(drive_level == 1);
-  cnc_interlock_attach(&il, false);
+  cnc_interlock_attach(&il, &a, false);
   CHECK(drive_level == 0);
 }
 
-/* Two devices reporting the switch: the line follows the latest reading and
- * stays observable while at least one device remains. */
-static void test_multiple_devices(void)
+/* Two devices reporting the switch with conflicting readings: one open
+ * blocks, whatever the other reads, and the line releases only when both
+ * read closed. A device that leaves takes its own reading with it. */
+static void test_one_device_open_blocks(void)
 {
   struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0}, b = {0};
   reset_recorder();
   cnc_interlock_init(&il, record_drive);
-  cnc_interlock_attach(&il, false);
-  cnc_interlock_attach(&il, false);
-  CHECK(drive_level == 0);
-  cnc_interlock_detach(&il);
-  CHECK(drive_level == 0);
-  cnc_interlock_event(&il, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
+  cnc_interlock_attach(&il, &a, true);
+  cnc_interlock_attach(&il, &b, false);
   CHECK(drive_level == 1);
-  cnc_interlock_detach(&il);
+  cnc_interlock_event(&il, &b, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  CHECK(drive_level == 1);            /* b's "closed" does not release a's "open" */
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  CHECK(drive_level == 0);
+  cnc_interlock_event(&il, &b, EV_SW, CNC_INTERLOCK_SW_CODE, 1);
   CHECK(drive_level == 1);
+  cnc_interlock_detach(&il, &b);
+  CHECK(drive_level == 0);            /* a reads closed and is still attached */
+  cnc_interlock_detach(&il, &a);
+  CHECK(drive_level == 1);
+}
+
+/* An edge that arrives after a device has detached (the disconnect detaches
+ * before the handle closes) changes nothing: the device, back with the loop
+ * open, still blocks. */
+static void test_an_edge_after_detach_is_ignored(void)
+{
+  struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
+  reset_recorder();
+  cnc_interlock_init(&il, record_drive);
+  cnc_interlock_attach(&il, &a, true);
+  cnc_interlock_detach(&il, &a);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  cnc_interlock_attach(&il, &a, true);
+  CHECK(drive_level == 1);
+}
+
+/* A reader that takes the device for itself keeps every event from the
+ * handler: the loop opens with no event, and the check against the
+ * device's own switch state blocks it. The block stands while the state
+ * stays open, and the closing edge, which arrives once the grab is gone,
+ * releases it. */
+static void test_check_blocks_a_loop_opened_unseen(void)
+{
+  struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
+  reset_recorder();
+  cnc_interlock_init(&il, record_drive);
+  cnc_interlock_attach(&il, &a, false);
+  cnc_interlock_check(&il, &a, false);
+  CHECK(drive_level == 0);            /* agreeing: nothing changes */
+  cnc_interlock_check(&il, &a, true);
+  CHECK(drive_level == 1);
+  cnc_interlock_check(&il, &a, true);
+  CHECK(drive_level == 1);
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  CHECK(drive_level == 0);
+}
+
+/* A check that finds the reading and the state apart counts the device
+ * open until a check finds them agreeing, whichever way they were apart:
+ * a closing edge the handler never saw holds the line one more check,
+ * then the state's "closed" releases it. */
+static void test_mismatch_counts_open_until_agreeing(void)
+{
+  struct cnc_interlock il;
+  struct cnc_interlock_dev a = {0};
+  reset_recorder();
+  cnc_interlock_init(&il, record_drive);
+  cnc_interlock_attach(&il, &a, true);
+  cnc_interlock_check(&il, &a, false);
+  CHECK(drive_level == 1);            /* apart: open */
+  cnc_interlock_event(&il, &a, EV_SW, CNC_INTERLOCK_SW_CODE, 0);
+  CHECK(drive_level == 1);            /* an event does not clear what a check found */
+  cnc_interlock_check(&il, &a, false);
+  CHECK(drive_level == 0);
+}
+
+/* Only the machine's gpio-keys switch node: no node, another node, or a
+ * node that is not gpio-keys is not the switch device. */
+static void test_switch_device_match(void)
+{
+  CHECK(cnc_interlock_is_switch_device(CNC_INTERLOCK_SWITCH_NODE, true));
+  CHECK(!cnc_interlock_is_switch_device(NULL, true));
+  CHECK(!cnc_interlock_is_switch_device(NULL, false));
+  CHECK(!cnc_interlock_is_switch_device("buttons", true));
+  CHECK(!cnc_interlock_is_switch_device(CNC_INTERLOCK_SWITCH_NODE, false));
 }
 
 int main(void)
@@ -202,11 +308,16 @@ int main(void)
   test_init_blocks();
   test_attach_reports_loop();
   test_events_follow_loop();
+  test_any_nonzero_reading_is_open();
   test_open_at_boot();
   test_unrelated_events_ignored();
   test_no_redundant_writes();
   test_detach_blocks();
-  test_multiple_devices();
+  test_one_device_open_blocks();
+  test_an_edge_after_detach_is_ignored();
+  test_check_blocks_a_loop_opened_unseen();
+  test_mismatch_counts_open_until_agreeing();
+  test_switch_device_match();
 
   if (failures) {
     fprintf(stderr, "interlock_test: %d check(s) failed\n", failures);

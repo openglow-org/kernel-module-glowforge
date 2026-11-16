@@ -159,15 +159,32 @@ int cnc_enable(struct cnc *self);
 int cnc_single_z_step(struct cnc *self, bool direction);
 
 /**
- * Sets the laser latch reset control output low (if value == 0) or high (if
- * value != 0).
- * When low, a button press can enable the laser.
- * When high, a button press cannot enable the laser.
- * Should be high when idle.
+ * The controller's lock (value != 0) or unlock (value == 0) of the laser
+ * latch (cnc/laser_latch). The latch reset line is high, and a button
+ * press cannot enable the laser, while any holder holds
+ * (latch_holders.h); it goes low, and a press can enable the laser, only
+ * at this unlock with no other holder holding.
  *
  * @return 0 on success
+ *         -EBUSY for an unlock while the cooling engine holds (nothing
+ *         changes)
  */
 int cnc_set_laser_latch(struct cnc *self, int value);
+
+/**
+ * The cooling engine's lock (value != 0) or release (value == 0) of the
+ * laser latch (cnc/laser_latch_cooling). Its lock takes the controller's
+ * hold with it; its release never moves the line.
+ *
+ * @return 0
+ */
+int cnc_set_laser_latch_cooling(struct cnc *self, int value);
+
+/**
+ * The final close of the pulse device: every holder holds again, and the
+ * line is driven locked.
+ */
+void cnc_laser_latch_close(struct cnc *self);
 
 /**
  * Clears all pulse data.
@@ -515,6 +532,9 @@ struct cnc {
   struct hrtimer laser_sample_timer;
   /** Drives INTERLOCK_LATCH_RESET from the remote-interlock switch state. */
   struct cnc_interlock interlock;
+  /** The laser latch's holders (LATCH_HOLDER_* bits, latch_holders.h),
+   *  under status_lock. */
+  unsigned int latch_holders;
   /** Working counts for the in-progress sampling window: LASER_ON samples
    *  that read low (emitting), LASER_PGOOD samples that read high (good). */
   u32 laser_on_low_count;

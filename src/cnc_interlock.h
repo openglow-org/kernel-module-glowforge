@@ -14,6 +14,19 @@
  * hardware. Because the latch is set-dominant, it stays blocked until the
  * line is released again *and* the loop is closed.
  *
+ * Each attached switch device keeps its own reading, and the line is
+ * released only while every attached device reads the loop closed. A
+ * device's reading comes from its events, and is checked against the
+ * device's own switch state (the input core's bitmap, which it keeps
+ * whoever else reads the device) at every run start and every
+ * CNC_INTERLOCK_POLL_MS: the reading becomes the bitmap's, and a check
+ * that found the two apart counts that device open until a check finds
+ * them agreeing. So a grab alone (a reader that takes the device for
+ * itself, which keeps every event from this handler) cannot hold the line
+ * released past one check. A writer that injects a closed reading into
+ * the device's event node moves the bitmap with it, and the check does
+ * not catch that.
+ *
  * The policy is deliberately free of kernel dependencies so it can be built
  * and exercised on the host; the kernel glue (an input handler on the
  * gpio-keys switch device) is compiled only under __KERNEL__.
@@ -39,7 +52,9 @@
 #define KERNEL_SRC_CNC_INTERLOCK_H_
 
 #ifdef __KERNEL__
+#include <linux/hrtimer.h>
 #include <linux/input.h>
+#include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #else
@@ -53,23 +68,50 @@
  */
 #define CNC_INTERLOCK_SW_CODE 5
 
+/**
+ * The switch device the handler binds to: the machine device tree's
+ * gpio-keys node of this name, and no other device that happens to report
+ * the same switch code.
+ */
+#define CNC_INTERLOCK_SWITCH_NODE "switches"
+
+/** How often each attached device's reading is checked against its own
+ *  switch state, milliseconds. */
+#define CNC_INTERLOCK_POLL_MS 10
+
 struct cnc_interlock;
 
 /** Writes the INTERLOCK_LATCH_RESET line: 1 = set the latch (block). */
 typedef void (*cnc_interlock_drive_fn)(struct cnc_interlock *il, int level);
 
+/** One switch device's view of the loop. */
+struct cnc_interlock_dev {
+  /** Attached: counted by the policy. */
+  bool attached;
+  /** Its reading: from its events, and from its switch state at a check. */
+  bool open;
+  /** The last check found its reading and its switch state apart. */
+  bool mismatch;
+};
+
 struct cnc_interlock {
   cnc_interlock_drive_fn drive;
   /** Number of switch devices currently reporting the loop. */
   int attached;
-  /** Last reported loop state; meaningful only while attached > 0. */
-  bool loop_open;
+  /** Number of attached devices counted open (reading open, or the last
+   *  check found them apart). */
+  int open;
   /** Level last handed to drive(); -1 until the first call. */
   int level;
 #ifdef __KERNEL__
-  /** Serializes the policy state between the input path and connect/disconnect. */
+  /** Serializes the policy state between the input path, connect and
+   *  disconnect, and the checks. */
   spinlock_t lock;
   struct input_handler handler;
+  /** The attached handles, for the checks (under lock). */
+  struct list_head handles;
+  /** Runs the check every CNC_INTERLOCK_POLL_MS. */
+  struct hrtimer poll_timer;
 #endif
 };
 
@@ -77,22 +119,39 @@ struct cnc_interlock {
 
 /** Initializes the state and drives the fail-safe level (blocked). */
 void cnc_interlock_init(struct cnc_interlock *il, cnc_interlock_drive_fn drive);
-/** A switch device that reports the loop is now attached; @loop_open is its current reading. */
-void cnc_interlock_attach(struct cnc_interlock *il, bool loop_open);
-/** A previously attached switch device went away. */
-void cnc_interlock_detach(struct cnc_interlock *il);
-/** Feeds one input event; anything other than the interlock switch is ignored. */
-void cnc_interlock_event(struct cnc_interlock *il, unsigned int type, unsigned int code, int value);
+/** Switch device @dev now reports the loop; @loop_open is its current reading. */
+void cnc_interlock_attach(struct cnc_interlock *il, struct cnc_interlock_dev *dev, bool loop_open);
+/** Switch device @dev went away. A device not attached is ignored. */
+void cnc_interlock_detach(struct cnc_interlock *il, struct cnc_interlock_dev *dev);
+/** Feeds one input event from @dev; anything other than the interlock
+ *  switch, or from a device not attached, is ignored. Any reading other
+ *  than 0 is open. */
+void cnc_interlock_event(struct cnc_interlock *il, struct cnc_interlock_dev *dev,
+                         unsigned int type, unsigned int code, int value);
+/** Checks @dev's reading against its own switch state, @state_open (the
+ *  input core's bitmap): the reading becomes the state, and a check that
+ *  found them apart counts @dev open until one finds them agreeing. A
+ *  device not attached is ignored. */
+void cnc_interlock_check(struct cnc_interlock *il, struct cnc_interlock_dev *dev, bool state_open);
 /** The level the policy wants on the line for the current state. */
 int cnc_interlock_level(const struct cnc_interlock *il);
+/** Whether a device whose parent has a device tree node named @node_name
+ *  (NULL: no node) with a gpio-keys compatible (@gpio_keys) is the switch
+ *  device the handler binds to. */
+bool cnc_interlock_is_switch_device(const char *node_name, bool gpio_keys);
 
 #ifdef __KERNEL__
 /* ---- kernel glue ---- */
 
-/** Registers the input handler; call after cnc_interlock_init(). */
+/** Registers the input handler and starts the checks; call after
+ *  cnc_interlock_init(). */
 int cnc_interlock_register(struct cnc_interlock *il, const char *name);
-/** Unregisters the input handler; the line is left in the blocked state. */
+/** Stops the checks and unregisters the input handler; the line is left
+ *  in the blocked state. */
 void cnc_interlock_unregister(struct cnc_interlock *il);
+/** Checks every attached device against its switch state now (a run
+ *  start). */
+void cnc_interlock_poll(struct cnc_interlock *il);
 #endif
 
 #endif

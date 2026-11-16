@@ -72,7 +72,7 @@ static int pulsedev_close(struct inode *inode, struct file *filp)
     cnc_halt(self);
     dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
   }
-  cnc_set_laser_latch(self, 1); /* lock laser on close */
+  cnc_laser_latch_close(self); /* every holder locks on the final close */
   clear_bit(0, &self->pulsedev_in_use);
   return 0;
 }
@@ -415,6 +415,7 @@ DEFINE_DECAY_ATTR(ATTR_X_DECAY, AXIS_X);
 DEFINE_DECAY_ATTR(ATTR_Y_DECAY, AXIS_Y);
 DEFINE_BOOL_ATTR(ATTR_Z_STEP, cnc_single_z_step);
 DEFINE_BOOL_ATTR(ATTR_LASER_LATCH, cnc_set_laser_latch);
+DEFINE_BOOL_ATTR(ATTR_LASER_LATCH_COOLING, cnc_set_laser_latch_cooling);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ENABLE, cnc_get_laser_enable);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ON, cnc_get_laser_on);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ON_SAMPLED, cnc_get_laser_on_sampled);
@@ -438,6 +439,7 @@ static struct attribute *cnc_attrs[] = {
   DEV_ATTR_PTR(ATTR_DISABLE),
   DEV_ATTR_PTR(ATTR_ENABLE),
   DEV_ATTR_PTR(ATTR_LASER_LATCH),
+  DEV_ATTR_PTR(ATTR_LASER_LATCH_COOLING),
   DEV_ATTR_PTR(ATTR_POSITION),
   DEV_ATTR_PTR(ATTR_FREE),
   DEV_ATTR_PTR(ATTR_MAX_BACKTRACK),

@@ -30,6 +30,7 @@
 
 #include "cnc_private.h"
 #include "io.h"
+#include "latch_holders.h"
 #include "notifiers.h"
 #include "sdma_macros.h"
 
@@ -750,6 +751,10 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
       io_pwm_set_duty_cycle(&self->laser_pwm, LASER_PWM_IDLE_DUTY);
     }
 
+    /* The interlock line from the switch device's own state, now: the
+     * run does not start on a reading that events alone kept. */
+    cnc_interlock_poll(&self->interlock);
+
     /* We could have transitioned to FAULT between the start of the function
      * and now, so we have to lock and check the fault state. If a fault
      * occurs during the execution of this block, we'll get a callback
@@ -775,12 +780,14 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
       self->status.running_backward = opts.backward;
 
       /* _driver_stop parks the FIRE line Hi-Z at every stop; if the
-       * latch is unlocked, restore SDMA drive for this run now, while
-       * the script is idle: the restore writes the whole GPIO data
-       * register from gpiolib's shadow, which must never land while the
-       * script is mid-byte. A resume's laser-off lead is the script's
-       * inhibit mask, set above. */
-      if (gpio_get_value(self->gpios[PIN_LASER_LATCH_RESET]) == 0) {
+       * latch is unlocked (no holder, and the line reads low), restore
+       * SDMA drive for this run now, while the script is idle: the
+       * restore writes the whole GPIO data register from gpiolib's
+       * shadow, which must never land while the script is mid-byte. A
+       * resume's laser-off lead is the script's inhibit mask, set
+       * above. */
+      if (latch_run_fire_drive(self->latch_holders,
+                               gpio_get_value(self->gpios[PIN_LASER_LATCH_RESET]))) {
         gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
       }
 
@@ -1140,30 +1147,72 @@ int cnc_clear_pulse_data(struct cnc *self, enum cnc_lseek_options opts)
 }
 
 
+/* Drives the latch line as a holder's write asks (latch_holders.h). Must
+ * be called with status_lock held. */
+static int _cnc_latch_drive(struct cnc *self, enum latch_drive drive)
+{
+  switch (drive) {
+    case LATCH_DRIVE_LOCK:
+      /* The line high (the button latch sets) and LASER_ON high
+       * impedance. */
+      gpio_set_value(self->gpios[PIN_LASER_LATCH_RESET], 1);
+      gpio_direction_input(self->gpios[PIN_LASER_ON]);
+      return 0;
+    case LATCH_DRIVE_UNLOCK:
+      gpio_set_value(self->gpios[PIN_LASER_LATCH_RESET], 0);
+      /* Allow LASER_ON to be driven by sdma - but never while a run or a
+       * ramp is in flight: a controlled stop keeps consuming pulse bytes
+       * with the FIRE line parked Hi-Z, and restoring drive here would
+       * play the remaining fire bits at reduced speed (a deeper burn at
+       * the stop point). Run start restores the drive itself when the
+       * latch is unlocked; a resume's laser-off lead is the script's own
+       * inhibit mask. The lock also keeps this write from racing
+       * _driver_stop into an idle state with FIRE left driven. */
+      if (latch_unlock_fire_drive(self->status.state == STATE_RUNNING,
+                                  self->status.accelerating || self->status.decelerating)) {
+        gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
+      }
+      return 0;
+    case LATCH_DRIVE_REFUSED:
+      return -EBUSY;
+    case LATCH_DRIVE_NONE:
+    default:
+      return 0;
+  }
+}
+
+
+static int cnc_latch_write(struct cnc *self, unsigned int holder, int value)
+{
+  int ret;
+  spin_lock_bh(&self->status_lock);
+  ret = _cnc_latch_drive(self, latch_holders_write(&self->latch_holders, holder, value != 0));
+  spin_unlock_bh(&self->status_lock);
+  if (ret == -EBUSY) {
+    dev_info_ratelimited(self->dev, "laser latch unlock refused: the cooling engine holds it");
+  }
+  return ret;
+}
+
+
 int cnc_set_laser_latch(struct cnc *self, int value)
 {
-  /* If value == 0, latch is unlocked and LASER_ON is an output. */
-  /* Otherwise, latch is locked and LASER_ON is high impedance. */
+  return cnc_latch_write(self, LATCH_HOLDER_CONTROLLER, value);
+}
+
+
+int cnc_set_laser_latch_cooling(struct cnc *self, int value)
+{
+  return cnc_latch_write(self, LATCH_HOLDER_COOLING, value);
+}
+
+
+void cnc_laser_latch_close(struct cnc *self)
+{
   spin_lock_bh(&self->status_lock);
-  gpio_set_value(self->gpios[PIN_LASER_LATCH_RESET], value);
-  if (value == 0) {
-    /* Allow LASER_ON to be driven by sdma - but never while a run or a
-     * ramp is in flight: a controlled stop keeps consuming pulse bytes
-     * with the FIRE line parked Hi-Z, and restoring drive here would
-     * play the remaining fire bits at reduced speed (a deeper burn at
-     * the stop point). Run start restores the drive itself when the
-     * latch is unlocked; a resume's laser-off lead is the script's own
-     * inhibit mask. The lock also keeps this write from racing
-     * _driver_stop into an idle state with FIRE left driven. */
-    if (self->status.state != STATE_RUNNING &&
-        !self->status.accelerating && !self->status.decelerating) {
-      gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
-    }
-  } else {
-    gpio_direction_input(self->gpios[PIN_LASER_ON]);
-  }
+  self->latch_holders = latch_holders_closed();
+  _cnc_latch_drive(self, LATCH_DRIVE_LOCK);
   spin_unlock_bh(&self->status_lock);
-  return 0;
 }
 
 
@@ -1638,6 +1687,9 @@ int cnc_probe(struct platform_device *pdev)
 
   spin_lock_init(&self->status_lock);
   mutex_init(&self->pulsebuf_lock);
+  /* Every holder holds from here; the latch reset pin powers up high to
+   * match. */
+  self->latch_holders = latch_holders_closed();
   tasklet_init(&self->fault_tasklet, fault_tasklet_fn, (unsigned long)self);
   cnc_set_step_frequency(self, STEP_FREQUENCY_DEFAULT);
   cnc_set_ramp_rate_hz_per_s(self, RAMP_RATE_DEFAULT_HZ_PER_S);
@@ -1799,6 +1851,12 @@ int cnc_probe(struct platform_device *pdev)
     goto failed_register_fault_irqs;
   }
 
+  /* Interlock-latch drive: blocked from here (the pin also powers up high)
+   * until the gpio-keys switch device attaches and reports the loop closed.
+   * Its state is ready before any attribute exists: a run store reaches
+   * its check. */
+  cnc_interlock_init(&self->interlock, cnc_interlock_drive);
+
   /* Create sysfs attributes */
   ret = sysfs_create_group(&pdev->dev.kobj, &cnc_attr_group);
   if (ret < 0) {
@@ -1817,9 +1875,7 @@ int cnc_probe(struct platform_device *pdev)
     goto failed_create_link;
   }
 
-  /* Interlock-latch drive: blocked from here (the pin also powers up high)
-   * until the gpio-keys switch device attaches and reports the loop closed. */
-  cnc_interlock_init(&self->interlock, cnc_interlock_drive);
+  /* The interlock's input handler and its checks. */
   ret = cnc_interlock_register(&self->interlock, "glowforge-interlock");
   if (ret) {
     dev_err(&pdev->dev, "failed to register the interlock input handler: %d", ret);

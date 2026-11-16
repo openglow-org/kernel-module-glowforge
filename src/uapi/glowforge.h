@@ -54,6 +54,7 @@
 #define ATTR_ENABLE               enable
 #define ATTR_Z_STEP               z_step
 #define ATTR_LASER_LATCH          laser_latch
+#define ATTR_LASER_LATCH_COOLING  laser_latch_cooling
 #define ATTR_LASER_ENABLE          laser_enable
 #define ATTR_LASER_ON              laser_on
 #define ATTR_LASER_ON_SAMPLED      laser_on_sampled

@@ -10,7 +10,7 @@ CFLAGS  ?= -O2
 CFLAGS  += -std=gnu11 -Wall -Wextra -Werror -I../src
 
 TESTS = interlock_test backtrack_test pic_stats_test heater_lease_test pic_reply_test head_format_test \
-	ledtrig_smooth_test head_verify_test
+	ledtrig_smooth_test head_verify_test latch_holders_test
 
 .PHONY: all check clean
 
@@ -40,6 +40,9 @@ ledtrig_smooth_test: ledtrig_smooth_test.c ../src/ledtrig_smooth_fade.h ../src/p
 
 head_verify_test: head_verify_test.c ../src/head_verify.h
 	$(CC) $(CFLAGS) -o $@ head_verify_test.c
+
+latch_holders_test: latch_holders_test.c ../src/latch_holders.h
+	$(CC) $(CFLAGS) -o $@ latch_holders_test.c
 
 check: all
 	@set -e; for t in $(TESTS); do ./$$t; done
