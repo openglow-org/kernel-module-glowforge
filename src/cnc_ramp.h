@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/**
+ * cnc_ramp.h
+ *
+ * The controlled acceleration and deceleration, and what a resume's lead
+ * must cover.
+ *
+ * A ramp changes the step frequency once per update interval (10 ms) by a
+ * fixed delta (the ramp rate over the updates per second). A deceleration
+ * falls from the step frequency to the floor, CNC_RAMP_MIN_HZ, and the run
+ * stops there. An acceleration rises from the floor and ends the moment it
+ * reaches the step frequency.
+ *
+ * A resume accelerates, and its laser-off lead (the waypoint counter) ends
+ * after a count of bytes, whatever the speed is then. A lead that ends
+ * inside the acceleration puts the job's FIRE bytes on the path below the
+ * commanded speed, at the floor first: at a 10 kHz tick that is eleven
+ * times the dwell per byte the job asked for. So the lead has to cover at
+ * least the bytes the acceleration plays below the step frequency, and the
+ * module refuses a shorter one. A feeder that computes its own minimum uses
+ * this same arithmetic.
+ *
+ * The arithmetic is kept free of kernel dependencies so the host test can
+ * pin it; the ramp timer applies the same step functions.
+ *
+ * Copyright 2026 514 LLC d/b/a OpenGlow
+ * Written by Scott Wiederhold
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+#ifndef KERNEL_SRC_CNC_RAMP_H_
+#define KERNEL_SRC_CNC_RAMP_H_
+
+#ifdef __KERNEL__
+#include <linux/errno.h>
+#include <linux/types.h>
+#else
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#endif
+
+/** The ramp's floor: a deceleration stops here, an acceleration starts here. */
+#define CNC_RAMP_MIN_HZ          900u
+/** Ramp updates per second (one every 10 ms). */
+#define CNC_RAMP_UPDATES_PER_SEC 100u
+
+/**
+ * One deceleration update from @freq by @delta. Saturating: the answer
+ * never falls below the floor, so an unsigned underflow can never program
+ * the timer with a degenerate divisor and turn the tail into a burst at the
+ * highest rate. The caller stops the run once @freq is at the floor.
+ */
+static inline uint32_t cnc_ramp_decel_next(uint32_t freq, uint32_t delta)
+{
+  if (freq > CNC_RAMP_MIN_HZ + delta) {
+    return freq - delta;
+  }
+  return CNC_RAMP_MIN_HZ;
+}
+
+/**
+ * One acceleration update from @freq by @delta toward @step_freq. Clamped:
+ * the answer never passes @step_freq, and @done is set once it is there,
+ * which ends the acceleration.
+ */
+static inline uint32_t cnc_ramp_accel_next(uint32_t freq, uint32_t delta,
+                                           uint32_t step_freq, bool *done)
+{
+  uint32_t next = freq + delta;
+  *done = (next >= step_freq);
+  return *done ? step_freq : next;
+}
+
+/**
+ * Bytes a resume's acceleration plays below @step_freq: one update
+ * interval at each frequency from the floor up, each counted whole, until
+ * the acceleration reaches @step_freq. A zero @delta never reaches it, so
+ * no lead covers it (the largest count).
+ *
+ * The count is in played bytes at one byte per tick. A power byte in the
+ * lead is played in the same tick as the step byte after it, so a lead
+ * that holds power bytes covers fewer ticks than it holds bytes.
+ */
+static inline uint32_t cnc_ramp_accel_bytes(uint32_t step_freq, uint32_t delta)
+{
+  uint32_t freq = CNC_RAMP_MIN_HZ;
+  uint32_t bytes = 0;
+  bool done = (freq >= step_freq);
+
+  if (delta == 0u) {
+    return ~(uint32_t)0u;
+  }
+  while (!done) {
+    bytes += (freq + CNC_RAMP_UPDATES_PER_SEC - 1u) / CNC_RAMP_UPDATES_PER_SEC;
+    freq = cnc_ramp_accel_next(freq, delta, step_freq, &done);
+  }
+  return bytes;
+}
+
+/**
+ * Whether a resume may run with a laser-off lead of @lead bytes at
+ * @step_freq and a ramp @delta per update. A lead of 0 never re-enables the
+ * laser and is always allowed; any other lead must cover the acceleration
+ * (cnc_ramp_accel_bytes). A shorter lead is refused with -ERANGE, before
+ * anything about the run changes.
+ */
+static inline int cnc_resume_lead_errno(uint32_t lead, uint32_t step_freq,
+                                        uint32_t delta)
+{
+  if (lead == 0u) {
+    return 0;
+  }
+  return (lead < cnc_ramp_accel_bytes(step_freq, delta)) ? -ERANGE : 0;
+}
+
+#endif

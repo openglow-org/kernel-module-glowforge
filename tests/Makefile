@@ -10,9 +10,12 @@ CFLAGS  ?= -O2
 CFLAGS  += -std=gnu11 -Wall -Wextra -Werror -I../src
 
 TESTS = interlock_test backtrack_test pic_stats_test heater_lease_test pic_reply_test head_format_test \
-	ledtrig_smooth_test head_verify_test latch_holders_test
+	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test
 
 .PHONY: all check clean
+
+# A failed assembly must not leave a truncated header behind.
+.DELETE_ON_ERROR:
 
 all: $(TESTS)
 
@@ -21,6 +24,16 @@ interlock_test: interlock_test.c ../src/cnc_interlock.c ../src/cnc_interlock.h
 
 backtrack_test: backtrack_test.c ../src/cnc_backtrack.h
 	$(CC) $(CFLAGS) -o $@ backtrack_test.c
+
+ramp_test: ramp_test.c ../src/cnc_ramp.h
+	$(CC) $(CFLAGS) -o $@ ramp_test.c
+
+# The script as the module builds it: assembled by the module's assembler.
+sdma.asm.h: ../asm/sdma.asm ../tools/sdma_asm.pl ../tools/mx51_sdma_set.pm
+	PERL5LIB=../tools perl ../tools/sdma_asm.pl ../asm/sdma.asm > $@
+
+sdma_script_test: sdma_script_test.c sdma.asm.h
+	$(CC) $(CFLAGS) -o $@ sdma_script_test.c
 
 pic_stats_test: pic_stats_test.c ../src/pic_stats.c ../src/pic_stats.h ../src/pic_sampler_policy.h \
 		../src/pic_sampler_core.h ../src/portable.h ../src/uapi/glowforge.h
@@ -48,4 +61,4 @@ check: all
 	@set -e; for t in $(TESTS); do ./$$t; done
 
 clean:
-	rm -f $(TESTS)
+	rm -f $(TESTS) sdma.asm.h

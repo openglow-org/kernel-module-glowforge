@@ -4,3 +4,6 @@
 /heater_lease_test
 /pic_reply_test
 /head_format_test
+/ramp_test
+/sdma_script_test
+/sdma.asm.h

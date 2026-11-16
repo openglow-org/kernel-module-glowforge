@@ -76,9 +76,18 @@
 # r1 flags:
 #   bit 0 - always set, can be tested for unconditional jumps
 #   bit 1 - set if last byte processed was a power level
-#           (prevents processing multiple power levels in a row)
+#           (prevents processing multiple power levels in a row). Cleared
+#           at every timer tick, so it holds within one tick and never
+#           carries into the next one, or across a stop into the next run.
 #   bit 2 - set if another byte should be processed immediately
 #           (instead of waiting for the next timer interrupt)
+#
+# The GPIO word in r3 carries the laser bits (30 and 31) from one byte to
+# the next. They are recomputed from the byte being played, and masked by
+# the laser inhibit, before the byte's first GPIO write: every word written
+# while a byte plays carries that byte's own laser state. A stop leaves r3
+# as its last byte set it, and the next run's first byte writes its own
+# laser state, never the stopped run's.
 #
 # Layout: branches are 8-bit displacements, so the main loop keeps only the
 # per-byte path; the waypoint action, the power-level path and the first
@@ -103,6 +112,7 @@ start:
 # Main loop iteration; executed every EPIT interrupt
 fifo_consume_byte:
   stf r1, 0xc8      # (PD) clear EPIT interrupt flag
+  bclri r1, 1       # a new tick: no power level applied in it yet
 
 fifo_consume_byte_no_iflag_clear:
   # Parked guard: scratch6 == 0 means end-of-data has been signaled and the
@@ -164,10 +174,24 @@ do_y_dir:
 do_z_dir:
   bclri r3, 17  # clear Z_DIR bit (pin 17 in GPIO bank)
   btsti r2, 6   # Z_DIR: bit 6 in pulse byte
-  bf set_dir
+  bf do_laser
   bseti r3, 17  # set Z_DIR bit if bit in pulse byte was set
 
-  # write direction bits to GPIO register
+  # set the laser bits from this byte, before its first GPIO write: the
+  # word in r3 still holds the previous byte's (or, at a run's first byte,
+  # the stopped run's last byte's) laser bits
+do_laser:
+  bclri r3, 30  # clear LASER_ENABLE bit (pin 30 in GPIO bank)
+  bclri r3, 31  # clear LASER_ON_HEAD bit (pin 31 in GPIO bank)
+  btsti r2, 4   # LASER: bit 4 in pulse byte
+  bf mask_laser
+  bseti r3, 30  # LASER_ENABLE: pin 30 in GPIO bank
+  bseti r3, 31  # LASER_ON_HEAD: pin 31 in GPIO bank
+mask_laser:
+  ld r0, (r7, 20) # apply the laser inhibit (a resume's laser-off lead)
+  andn r3, r0
+
+  # write direction and laser bits to GPIO register
 set_dir:
   stf r3, 0x2b  # (MD|SZ32|FL) write to GPIO register
 
@@ -194,23 +218,14 @@ do_y_step:
   # set Z step bit (it's already cleared from the previous iteration)
 do_z_step:
   btsti r2, 5   # Z_STEP: bit 5 in pulse byte
-  bf do_laser
+  bf set_step_and_laser
   bseti r3, 21  # Z_STEP: pin 21 in GPIO bank
 
-  # set laser bit
-do_laser:
-  bclri r3, 30  # clear LASER_ENABLE bit (pin 30 in GPIO bank)
-  bclri r3, 31  # clear LASER_ON_HEAD bit (pin 31 in GPIO bank)
-  btsti r2, 4   # LASER: bit 4 in pulse byte
-  bf set_step_and_laser
-  bseti r3, 30  # LASER_ENABLE: pin 30 in GPIO bank
-  bseti r3, 31  # LASER_ON_HEAD: pin 31 in GPIO bank
-
-  # write step and laser enable bits to GPIO register
+  # write step and laser enable bits to GPIO register (the laser bits are
+  # this byte's, set and masked by the inhibit before the direction write;
+  # nothing since has touched them)
 set_step_and_laser:
   ld r0, (r7, 18) # apply motor lock
-  andn r3, r0
-  ld r0, (r7, 20) # apply the laser inhibit (a resume's laser-off lead)
   andn r3, r0
   stf r3, 0x2b  # (MD|SZ32|FL) write to GPIO register
 

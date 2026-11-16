@@ -29,6 +29,7 @@
  */
 
 #include "cnc_private.h"
+#include "cnc_ramp.h"
 #include "io.h"
 #include "latch_holders.h"
 #include "notifiers.h"
@@ -82,23 +83,19 @@ extern int cnc_enabled;
 #define CHARGE_PUMP_INTERVAL_NS               (200 * NSEC_PER_MSEC)
 
 /**
- * Minimum step frequency for controlled decelerations and accelerations.
+ * Number of ramp updates per second (cnc_ramp.h), and the interval between
+ * them. The ramp rate is specified in Hz/s, so the per-update step-frequency
+ * delta is (ramp_rate / RAMP_UPDATES_PER_SEC).
  */
-#define RAMP_UPDATE_INTERVAL_NS               (10 * NSEC_PER_MSEC)
+#define RAMP_UPDATES_PER_SEC                  CNC_RAMP_UPDATES_PER_SEC
+#define RAMP_UPDATE_INTERVAL_NS               (NSEC_PER_SEC / RAMP_UPDATES_PER_SEC)
 
 /**
  * Minimum step frequency for controlled decelerations and accelerations.
  * (Deceleration stops when this frequency is reached, and acceleration begins
  * at this frequency.)
  */
-#define RAMP_MIN_STEP_FREQUENCY               900
-
-/**
- * Number of ramp updates per second, derived from the update interval.
- * The ramp rate is specified in Hz/s, so the per-update step-frequency delta
- * is (ramp_rate / RAMP_UPDATES_PER_SEC).
- */
-#define RAMP_UPDATES_PER_SEC                  (NSEC_PER_SEC / RAMP_UPDATE_INTERVAL_NS)
+#define RAMP_MIN_STEP_FREQUENCY               CNC_RAMP_MIN_HZ
 
 /**
  * Controlled acceleration/deceleration rate, in Hz/s (the amount by which the
@@ -517,24 +514,23 @@ static enum hrtimer_restart ramp_update_tasklet_fn(struct hrtimer *timer)
       _driver_stop(self, STATE_IDLE);
       return HRTIMER_NORESTART;
     }
-    /* Saturating decrement: an unsigned underflow here would program
-     * the EPIT with a degenerate divisor (see epit_hz_to_divisor) and
-     * turn the decel tail into a max-rate burst - or, in the wrap
+    /* Saturating decrement (cnc_ramp.h): an unsigned underflow here would
+     * program the EPIT with a degenerate divisor (see epit_hz_to_divisor)
+     * and turn the decel tail into a max-rate burst - or, in the wrap
      * case, wedge this loop in RUNNING for hours. */
-    if (self->ramp_step_freq > RAMP_MIN_STEP_FREQUENCY + self->ramp_step_freq_delta) {
-      self->ramp_step_freq -= self->ramp_step_freq_delta;
-    } else {
-      self->ramp_step_freq = RAMP_MIN_STEP_FREQUENCY;
-    }
+    self->ramp_step_freq = cnc_ramp_decel_next(self->ramp_step_freq,
+                                               self->ramp_step_freq_delta);
   }
   else if (self->status.accelerating) {
-    self->ramp_step_freq += self->ramp_step_freq_delta;
-    if (self->ramp_step_freq >= self->step_freq) {
+    bool reached;
+    /* Clamped at step_freq (cnc_ramp.h): a later deceleration in this run
+     * starts from step_freq, not from an overshoot. */
+    self->ramp_step_freq = cnc_ramp_accel_next(self->ramp_step_freq,
+                                               self->ramp_step_freq_delta,
+                                               self->step_freq, &reached);
+    if (reached) {
       dev_dbg(self->dev, "stopping acceleration");
       epit_set_hz(self->epit, self->step_freq); /* restore full step freq */
-      /* The ramp is over: a later deceleration in this run starts from
-       * step_freq, not from the accel overshoot. */
-      self->ramp_step_freq = self->step_freq;
       self->status.accelerating = false;
       self->status.decelerating = false;
       return HRTIMER_NORESTART;
@@ -640,6 +636,22 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
 
     case STATE_DISABLED:
     case STATE_IDLE:
+      /* A resume's laser-off lead must outlast its acceleration at the
+       * step frequency and ramp in force (cnc_ramp.h): a lead that ends
+       * inside the ramp plays the job's FIRE bytes below the commanded
+       * speed, from 900 Hz up. Refused before anything about the run
+       * changes. */
+      if (opts.accelerate && !opts.backward) {
+        ret = cnc_resume_lead_errno(opts.num_steps, self->step_freq,
+                                    self->ramp_step_freq_delta);
+        if (ret) {
+          dev_err(self->dev, "resume refused: a lead of %u bytes ends inside "
+                  "the %u-byte acceleration to %u Hz", (unsigned)opts.num_steps,
+                  cnc_ramp_accel_bytes(self->step_freq, self->ramp_step_freq_delta),
+                  self->step_freq);
+          break;
+        }
+      }
       /* defer loading until we're out of atomic context */
       need_to_start = true;
       break;
