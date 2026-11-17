@@ -25,19 +25,12 @@
 #define KERNEL_SRC_PIC_PRIVATE_H_
 
 #include "pic.h"
+#include "pic_frame.h"
 #include "pic_sampler_core.h"
 #include "notifiers.h"
 #include "uapi/glowforge.h"
 #include <linux/leds.h>
 #include <linux/spinlock.h>
-
-#define REGISTER_READ_COMMAND(reg)  ((reg)<<1)
-#define REGISTER_WRITE_COMMAND(reg) (0x80|((reg)<<1))
-
-struct pic_transaction {
-  pic_command cmd;
-  pic_value value;
-} __attribute__((packed));
 
 /**
  * Maximum number of registers that can be transferred at once.

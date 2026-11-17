@@ -124,11 +124,9 @@ static ssize_t hex_store(struct device *dev, struct device_attribute *attr, cons
   for (i = 0; i < num_tx && buf; i++) {
     nfields = sscanf(buf, "%hhx=%hx", &reg, &value);
     if (nfields == 2) {
-      raw[i].cmd = REGISTER_WRITE_COMMAND(reg);
-      raw[i].value = value;
+      pic_frame_write(&raw[i], reg, value);
     } else if (nfields == 1) {
-      raw[i].cmd = REGISTER_READ_COMMAND(reg);
-      raw[i].value = 0;
+      pic_frame_read(&raw[i], reg);
     } else {
       return -EINVAL;
     }

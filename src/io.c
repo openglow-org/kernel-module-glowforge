@@ -23,6 +23,7 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 #include "io.h"
+#include "pwm_duty.h"
 
 #include <linux/io.h>
 #include <linux/gpio.h>
@@ -184,16 +185,17 @@ int io_init_pwms(struct device *dev, const struct pwm_channel_config *pwm_config
 
     if (unlikely(config->period == 0)) {
       pr_err("period must be nonzero for PWM channel \"%s\"\n", name);
-      ret = -1;
+      ret = -EINVAL;
       goto fail;
     }
     ch->period = config->period;
 
     pwmdev = pwm_get(dev, config->name);
     if (unlikely(IS_ERR(pwmdev))) {
-      pr_err("failed to request PWM \"%s\": %ld\n", name, PTR_ERR(pwmdev));
+      /* The PWM's own error, so a provider not bound yet (-EPROBE_DEFER)
+       * has the driver core probe again later. */
+      ret = dev_err_probe(dev, PTR_ERR(pwmdev), "failed to request PWM \"%s\"\n", name);
       ch->pwmdev = NULL;
-      ret = -1;
       goto fail;
     } else {
       ch->pwmdev = pwmdev;
@@ -225,19 +227,22 @@ fail:
 }
 
 
-void io_pwm_set_duty_cycle(struct pwm_channel *pwm_channel, u16 duty)
+static int io_pwm_apply(void *ctx, uint32_t duty_ns, uint32_t period_ns)
 {
-  /* Directly mapping the interval [0,65535] to the closed interval [0%,100%] */
-  /* requires division by 65535 (and 64-bit division would be needed to avoid */
-  /* overflow.) */
-  /* For simplification, map 0 to 0%, and [1,65535] to [0.003%,100%]. */
+  return pwm_config(ctx, duty_ns, period_ns);
+}
+
+
+int io_pwm_set_duty_cycle(struct pwm_channel *pwm_channel, u16 duty)
+{
+  /* 0 is 0 %, and [1,65535] map to [0.003 %,100 %] (pwm_duty_ns). The
+   * stored duty, which the channel's attribute reads back, changes only
+   * when the PWM took the new one (pwm_duty_set). */
   struct pwm_device *pwmdev = pwm_channel->pwmdev;
-  if (pwmdev) {
-    u32 period_ns = pwm_channel->period;
-    u32 duty_ns = (duty) ? (period_ns*(duty+1)) >> 16 : 0;
-    pwm_channel->duty_fraction = duty;
-    pwm_config(pwmdev, duty_ns, period_ns);
+  if (!pwmdev) {
+    return -ENODEV;
   }
+  return pwm_duty_set(&pwm_channel->duty_fraction, pwm_channel->period, duty, io_pwm_apply, pwmdev);
 }
 
 

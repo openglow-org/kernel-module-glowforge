@@ -186,7 +186,8 @@ void io_release_gpios(int *gpios, size_t ngpios);
  * @param pwm_configs   Array of configurations to use for each channel
  * @param pwm_channels  Channels to populate and initialize
  * @param npwms         Number of PWM channels in the preceding arrays
- * @return              0 on success, error code on failure
+ * @return              0 on success, a negative errno on failure (the PWM
+ *                      core's own, -EPROBE_DEFER included)
  */
 int io_init_pwms(struct device *dev, const struct pwm_channel_config *pwm_configs, struct pwm_channel *pwm_channels, size_t npwms);
 
@@ -195,11 +196,14 @@ int io_init_pwms(struct device *dev, const struct pwm_channel_config *pwm_config
  *
  * @param pwm_channel Channel to update
  * @param duty        Desired duty cycle (0=0%, 65535=100%)
+ * @return            0, or the PWM's negative errno; the stored duty
+ *                    (io_pwm_get_duty_cycle) changes only on 0
  */
-void io_pwm_set_duty_cycle(struct pwm_channel *pwm_channel, u16 duty);
+int io_pwm_set_duty_cycle(struct pwm_channel *pwm_channel, u16 duty);
 
 /**
- * Retrieves the current duty cycle setting of the given PWM channel.
+ * Retrieves the duty cycle in force on the given PWM channel: the last one
+ * the PWM took.
  *
  * @param pwm_channel Channel
  * @return            Duty cycle (0=0%, 65535=100%)

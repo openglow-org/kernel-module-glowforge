@@ -43,6 +43,7 @@
 #define KERNEL_SRC_PIC_SAMPLER_CORE_H_
 
 #include "portable.h"
+#include "pic_frame.h"
 #include "pic_stats.h"
 #include "pic_sampler_policy.h"
 #include "uapi/glowforge.h"
@@ -107,8 +108,8 @@ struct pic_sampler_ops {
 
 /** One read, under the lock: @ret is its transfer's result, @start_ns the
  *  time it started. A read counts only with every register in it and the
- *  PIC's ID word in register 0: the bus master never errors on a dead or
- *  reset PIC, it reads all zeros or all ones. Any other read counts as an
+ *  PIC's ID word in register 0 (pic_reply_counts, the rule a single
+ *  register's read is judged by as well). Any other read counts as an
  *  error and empties the windows, and leaves the newest good read as it
  *  was. Returns 0 for a read that counts, -1 for an error. */
 static inline int pic_sampler_take(struct pic_sampler_core *c, long long start_ns, int ret,
@@ -118,7 +119,7 @@ static inline int pic_sampler_take(struct pic_sampler_core *c, long long start_n
   unsigned int i;
 
   if (ret != (int)(PIC_NUM_REGISTERS * sizeof(pic_value)) ||
-      regs[PIC_REG_DUMMY - PIC_FIRST_REGISTER] != PIC_MAGIC_NUMBER) {
+      !pic_reply_counts(regs[PIC_REG_DUMMY - PIC_FIRST_REGISTER])) {
     c->errors++;
     pic_stats_clear(&c->stats);
     return -1;

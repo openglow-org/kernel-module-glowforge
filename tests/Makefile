@@ -10,7 +10,7 @@ CFLAGS  ?= -O2
 CFLAGS  += -std=gnu11 -Wall -Wextra -Werror -I../src
 
 TESTS = interlock_test backtrack_test pic_stats_test heater_lease_test pic_reply_test head_format_test \
-	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test
+	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test pwm_duty_test
 
 .PHONY: all check clean
 
@@ -36,8 +36,11 @@ sdma_script_test: sdma_script_test.c sdma.asm.h
 	$(CC) $(CFLAGS) -o $@ sdma_script_test.c
 
 pic_stats_test: pic_stats_test.c ../src/pic_stats.c ../src/pic_stats.h ../src/pic_sampler_policy.h \
-		../src/pic_sampler_core.h ../src/portable.h ../src/uapi/glowforge.h
+		../src/pic_sampler_core.h ../src/pic_frame.h ../src/portable.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ pic_stats_test.c ../src/pic_stats.c
+
+pwm_duty_test: pwm_duty_test.c ../src/pwm_duty.h ../src/portable.h
+	$(CC) $(CFLAGS) -o $@ pwm_duty_test.c
 
 heater_lease_test: heater_lease_test.c ../src/heater_lease.h ../src/thermal_safe.h
 	$(CC) $(CFLAGS) -o $@ heater_lease_test.c

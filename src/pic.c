@@ -89,14 +89,17 @@ static const struct pic_transaction initial_values[] = {
 };
 
 
-int pic_read_one_register(struct spi_device *spi, enum pic_register reg)
+/* A single register's read, with register 0 read in the same transfer
+ * (pic_frame_single_read): the reply's frames into @rx, and the transfer's
+ * result. */
+static int pic_read_frames(struct spi_device *spi, enum pic_register reg,
+                           struct pic_transaction rx[PIC_SINGLE_READ_FRAMES])
 {
   struct pic *self = spi_get_drvdata(spi);
   struct spi_transfer x = {0};
-  int ret;
   int status;
 
-  x.len = sizeof(struct pic_transaction);
+  x.len = PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction);
   x.word_delay.value = TRANSFER_DELAY_USECS;
   x.word_delay.unit = SPI_DELAY_UNIT_USECS;
   x.delay.value = TRANSFER_DELAY_USECS;
@@ -105,12 +108,23 @@ int pic_read_one_register(struct spi_device *spi, enum pic_register reg)
   x.rx_buf = self->rxbuf;
 
   mutex_lock(&self->lock);
-  self->txbuf[0].cmd = REGISTER_READ_COMMAND(reg);
+  pic_frame_single_read(self->txbuf, reg);
   self->rxbuf_size = x.len;
   status = pic_transfer(self, spi, &x);
-  ret = (status == 0) ? self->rxbuf[0].value : status;
+  memcpy(rx, self->rxbuf, PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction));
   mutex_unlock(&self->lock);
-  return ret;
+  return status;
+}
+
+
+/* The register's value, or a negative errno: -EIO when register 0 did not
+ * read the PIC's ID, which is how a dead or reset PIC answers. */
+int pic_read_one_register(struct spi_device *spi, enum pic_register reg)
+{
+  struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
+  int status = pic_read_frames(spi, reg, rx);
+
+  return pic_single_read_result(rx, status);
 }
 
 
@@ -132,10 +146,10 @@ int pic_write_one_register(struct spi_device *spi, enum pic_register reg, pic_va
 #endif
 
   mutex_lock(&self->lock);
-  self->txbuf[0].cmd = REGISTER_WRITE_COMMAND(reg);
-  self->txbuf[0].value = new_value;
 #if VERIFY_WRITES
-  self->txbuf[1].cmd = REGISTER_READ_COMMAND(reg);
+  pic_frame_verified_write(self->txbuf, reg, &new_value, 1);
+#else
+  pic_frame_write(&self->txbuf[0], reg, new_value);
 #endif
   self->rxbuf_size = x.len;
   ret = pic_transfer(self, spi, &x);
@@ -178,9 +192,7 @@ int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg,
   x.rx_buf = self->rxbuf;
 
   mutex_lock(&self->lock);
-  for (i = 0; i < num_regs; i++) {
-    self->txbuf[i].cmd = REGISTER_READ_COMMAND(first_reg+i);
-  }
+  pic_frame_read_range(self->txbuf, first_reg, num_regs);
   self->rxbuf_size = x.len;
   ret = pic_transfer(self, spi, &x);
   if (ret == 0) {
@@ -224,13 +236,11 @@ int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg
 #endif
 
   mutex_lock(&self->lock);
-  for (i = 0; i < num_regs; i++) {
-    self->txbuf[i].cmd = REGISTER_WRITE_COMMAND(first_reg+i);
-    self->txbuf[i].value = *bptr++;
-  }
 #if VERIFY_WRITES
+  pic_frame_verified_write(self->txbuf, first_reg, bptr, num_regs);
+#else
   for (i = 0; i < num_regs; i++) {
-    self->txbuf[num_regs+i].cmd = REGISTER_READ_COMMAND(first_reg+i);
+    pic_frame_write(&self->txbuf[i], first_reg+i, bptr[i]);
   }
 #endif
   self->rxbuf_size = x.len;
@@ -343,18 +353,24 @@ int pic_probe(struct spi_device *spi)
   pic_sampler_init(spi);
 
 #if ENABLE_DEVICE_DETECTION
-  /* Detect the device */
-  ret = pic_read_one_register(spi, PIC_REG_DUMMY);
-  if (ret < 0) {
-    dev_err(&spi->dev, "failed to communicate with device, error %d", ret);
-    goto failed_pic_detect;
-  }
-  if (ret != PIC_MAGIC_NUMBER) {
-    dev_err(&spi->dev, "failed to detect device: returned ID %04hx, expected %04hx", ret, PIC_MAGIC_NUMBER);
-    ret = -ENODEV;
-    goto failed_pic_detect;
-  } else {
-    dev_dbg(&spi->dev, "found device, ID=%04hx", ret);
+  /* Detect the device. The frames are read here, not through
+   * pic_read_one_register, so a wrong ID word is named in the log: the
+   * single read answers only -EIO for it. */
+  {
+    struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
+
+    ret = pic_read_frames(spi, PIC_REG_DUMMY, rx);
+    if (ret < 0) {
+      dev_err(&spi->dev, "failed to communicate with device, error %d", ret);
+      goto failed_pic_detect;
+    }
+    if (!pic_reply_counts(rx[0].value)) {
+      dev_err(&spi->dev, "failed to detect device: returned ID %04hx (then %04hx), expected %04hx",
+              rx[0].value, rx[1].value, PIC_MAGIC_NUMBER);
+      ret = -ENODEV;
+      goto failed_pic_detect;
+    }
+    dev_dbg(&spi->dev, "found device, ID=%04hx", rx[0].value);
   }
 #endif
 

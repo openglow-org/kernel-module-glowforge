@@ -13,7 +13,9 @@
  * off). And the sampler's work (src/pic_sampler_core.h) against a faked
  * kernel side: which reads count, the read's time, the tick grid, the
  * readers' lock, the means text and the snapshot's bytes, and its start
- * and stop.
+ * and stop. And the PIC's frames (src/pic_frame.h): every read frame's
+ * value bytes zero, a single register's read with register 0 in the same
+ * transfer, and the rule its reply is judged by, the sampler's own.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -372,17 +374,20 @@ static void test_take(void)
   fake_up(&f, &c);
   CHECK(pic_sampler_take(&c, 1000 * MS, f.read_ret, f.regs) == 0);
   CHECK(pic_sampler_take(&c, 1020 * MS, f.read_ret, f.regs) == 0);
-  /* every register, but no ID word: a dead PIC reads zeros */
+  /* every register, but no ID word: a dead PIC reads zeros, or all ones */
   memset(dead, 0, sizeof(dead));
   CHECK(pic_sampler_take(&c, 1040 * MS, f.read_ret, dead) == -1);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(c.reads == 2 && c.errors == 1 && s.n_long == 0);
   CHECK(c.read_ns == 1020 * MS && c.regs[0] == PIC_MAGIC_NUMBER);
+  memset(dead, 0xff, sizeof(dead));
+  CHECK(pic_sampler_take(&c, 1045 * MS, f.read_ret, dead) == -1);
+  CHECK(c.reads == 2 && c.errors == 2 && c.read_ns == 1020 * MS);
   /* the ID word, but a short transfer */
   CHECK(pic_sampler_take(&c, 1060 * MS, f.read_ret, f.regs) == 0);
   CHECK(pic_sampler_take(&c, 1080 * MS, 20, f.regs) == -1);
   pic_stats_summarize(&c.stats, 0, &s);
-  CHECK(c.reads == 3 && c.errors == 2 && c.read_ns == 1060 * MS && s.n_long == 0);
+  CHECK(c.reads == 3 && c.errors == 3 && c.read_ns == 1060 * MS && s.n_long == 0);
 
   /* two periods (40 ms) after the last good read keeps the run; a
    * nanosecond more starts it over, holding only the new read */
@@ -393,6 +398,67 @@ static void test_take(void)
   CHECK(pic_sampler_take(&c, 1180 * MS + 1, f.read_ret, f.regs) == 0);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(s.n_long == 1);
+}
+
+/* Every frame that reads carries zero value bytes, over a buffer that held
+ * anything before (src/pic_frame.h): out of step, the PIC takes a value
+ * byte as its next command, and a zero byte is a read of register 0, never
+ * a write. A single register's read reads register 0 first, the ID word
+ * its reply is judged by. */
+static void test_frames(void)
+{
+  struct pic_transaction tx[2 * PIC_NUM_REGISTERS];
+  static const pic_value vals[3] = { 0x0123, 0x0045, 0x03ff };
+  int zero = 1;
+  unsigned int i;
+
+  memset(tx, 0xff, sizeof(tx));
+  pic_frame_single_read(tx, PIC_REG_WATER_THERM2);
+  CHECK(tx[0].cmd == REGISTER_READ_COMMAND(PIC_REG_DUMMY) && tx[0].value == 0);
+  CHECK(tx[1].cmd == REGISTER_READ_COMMAND(PIC_REG_WATER_THERM2) && tx[1].value == 0);
+  CHECK(PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction) == 6);
+
+  /* a range read, every register in one transfer as the sampler reads them */
+  memset(tx, 0xff, sizeof(tx));
+  pic_frame_read_range(tx, PIC_FIRST_REGISTER, PIC_NUM_REGISTERS);
+  for (i = 0; i < PIC_NUM_REGISTERS; i++) {
+    zero &= tx[i].cmd == REGISTER_READ_COMMAND(i) && tx[i].value == 0;
+  }
+  CHECK(zero);
+
+  /* a verified write: the writes with their values, then a read of each */
+  memset(tx, 0xff, sizeof(tx));
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, vals, 3);
+  zero = 1;
+  for (i = 0; i < 3; i++) {
+    zero &= tx[i].cmd == REGISTER_WRITE_COMMAND(PIC_REG_STEP_DAC_X + i) && tx[i].value == vals[i];
+    zero &= tx[3 + i].cmd == REGISTER_READ_COMMAND(PIC_REG_STEP_DAC_X + i) && tx[3 + i].value == 0;
+  }
+  CHECK(zero);
+}
+
+/* A single register's read answers its value only when register 0 read the
+ * PIC's ID; a dead or reset PIC (all zeros, all ones) is -EIO, and a failed
+ * transfer keeps its own error. */
+static void test_single_read(void)
+{
+  struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
+
+  rx[0].value = PIC_MAGIC_NUMBER;
+  rx[1].value = 568;
+  CHECK(pic_single_read_result(rx, 0) == 568);
+  CHECK(pic_single_read_result(rx, -110) == -110);
+  rx[0].value = 0;
+  rx[1].value = 0;
+  CHECK(pic_single_read_result(rx, 0) == -EIO);
+  rx[0].value = 0xffff;
+  rx[1].value = 0xffff;
+  CHECK(pic_single_read_result(rx, 0) == -EIO);
+  /* out of step: plausible data in both words, no ID */
+  rx[0].value = 0x5300;
+  rx[1].value = 600;
+  CHECK(pic_single_read_result(rx, 0) == -EIO);
+  CHECK(pic_reply_counts(PIC_MAGIC_NUMBER) && !pic_reply_counts(0) && !pic_reply_counts(0xffff));
 }
 
 /* A read's time is the clock before its transfer, so a slow transfer never
@@ -555,6 +621,8 @@ int main(void)
   test_policy();
   test_fresh();
   test_take();
+  test_frames();
+  test_single_read();
   test_cycle();
   test_tick();
   test_readers();

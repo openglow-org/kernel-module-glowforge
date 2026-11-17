@@ -28,6 +28,7 @@
 #include "notifiers.h"
 #include <linux/platform_device.h>
 #include <linux/hrtimer.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
@@ -76,6 +77,10 @@ struct thermal {
   int gpios[THERMAL_NUM_GPIO_PINS];
   /** PWM channels. */
   struct pwm_channel pwms[THERMAL_NUM_PWM_CHANNELS];
+  /** The fan duties' attributes: a store's PWM write and its stored duty,
+   *  and a read of it, one at a time, whoever writes (a PWM write may
+   *  sleep, so a mutex). */
+  struct mutex pwm_lock;
   /** Heater control uses a low frequency PWM controlled by software. */
   struct hrtimer heater_pwm_timer;
   /** Heater PWM duty cycle; 0=0%, 65535=100% */

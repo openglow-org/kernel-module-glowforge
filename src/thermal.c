@@ -171,18 +171,28 @@ static inline u64 get_tach_value_ns(struct tach_channel *tach)
       ? last_period_ns : 0);
 }
 
+/* A fan duty: a read returns the duty in force, the last one the PWM took;
+ * a write the PWM refuses fails with the PWM's error and leaves the duty in
+ * force as it was. Two writers (the cooling engine and a controller) take
+ * pwm_lock, so the duty read back is the one applied. */
 #define DEFINE_PWM_ATTR(name, pwm) \
   static ssize_t name##_show(struct device *dev, struct device_attribute *attr, char *buf) { \
     struct thermal *self = dev_get_drvdata(dev); \
-    return scnprintf(buf, PAGE_SIZE, "%hu\n", io_pwm_get_duty_cycle(&self->pwms[pwm])); } \
+    u16 duty; \
+    mutex_lock(&self->pwm_lock); \
+    duty = io_pwm_get_duty_cycle(&self->pwms[pwm]); \
+    mutex_unlock(&self->pwm_lock); \
+    return scnprintf(buf, PAGE_SIZE, "%hu\n", duty); } \
   static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
     struct thermal *self = dev_get_drvdata(dev); \
     unsigned long new_value; \
     ssize_t ret = kstrtoul(buf, 10, &new_value); \
     if (ret) { return ret; } \
     if (new_value > 65535) { return -EINVAL; } \
-    io_pwm_set_duty_cycle(&self->pwms[pwm], new_value); \
-    return count; } \
+    mutex_lock(&self->pwm_lock); \
+    ret = io_pwm_set_duty_cycle(&self->pwms[pwm], new_value); \
+    mutex_unlock(&self->pwm_lock); \
+    return ret ? ret : count; } \
   static DEVICE_ATTR(name, S_IRUSR|S_IWUSR, name##_show, name##_store)
 
 #define DEFINE_GPIO_ATTR(name, pin) \
@@ -432,6 +442,7 @@ int thermal_probe(struct platform_device *pdev)
   platform_set_drvdata(pdev, self);
 
   spin_lock_init(&self->heater_lock);
+  mutex_init(&self->pwm_lock);
   INIT_WORK(&self->heater_lapse_work, heater_lapse_work_fn);
   lease_asked = READ_ONCE(heater_lease_ms);
   /* The parameter reads back as the lease in use. */
