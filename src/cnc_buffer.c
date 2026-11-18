@@ -95,7 +95,9 @@ void cnc_buffer_destroy(struct cnc *self)
  */
 static int cnc_buffer_sync_head(struct cnc *self)
 {
-  int ret = sdma_get_reg(self->sdmac, &self->pulsebuf_fifo.kfifo.out, scratch4);
+  int ret = cnc_engine_note(self,
+    sdma_get_reg(self->sdmac, &self->pulsebuf_fifo.kfifo.out, scratch4),
+    CNC_XFER_KEEPS_RING);
   if (ret) {
     dev_err(self->dev, "context fetch failed: %d", ret);
   }
@@ -150,8 +152,14 @@ ssize_t cnc_buffer_add_user_data(struct cnc *self, const uint8_t __user *data, s
   }
 
   self->pulsebuf_total_bytes += count;
-  /* inform SDMA of the new tail index; just change one register */
-  ret = sdma_set_reg(self->sdmac, &self->pulsebuf_fifo.kfifo.in, scratch5);
+  /* inform SDMA of the new tail index; just change one register. A publish
+   * that fails is not rolled back: a timed-out one may still land. It
+   * leaves the engine's state unknown instead, which halts a running
+   * engine and refuses every run until a data clear lands, so the bytes
+   * of a write that failed, or of one written again, never play. */
+  ret = cnc_engine_note(self,
+    sdma_set_reg(self->sdmac, &self->pulsebuf_fifo.kfifo.in, scratch5),
+    CNC_XFER_CHANGES_RING);
   if (ret) {
     dev_err(self->dev, "context load failed: %d", ret);
     goto out;
@@ -204,22 +212,28 @@ int cnc_buffer_clear(struct cnc *self, unsigned int flags)
     self->pulsebuf_total_bytes = 0;
   }
 
-  /* convert register numbers (i.e. word offsets) to byte offsets */
-  return sdma_load_partial_context(self->sdmac,
+  /* convert register numbers (i.e. word offsets) to byte offsets. A data
+   * clear that lands puts the engine on the head and tail the fifo now
+   * holds, which makes an unknown engine state known again; one that
+   * fails leaves the fifo reset and the engine where it was, so the state
+   * is unknown until one lands (cnc_clear_xfer). */
+  return cnc_engine_note(self, sdma_load_partial_context(self->sdmac,
     (struct sdma_context_data *)(((uint32_t *)(&cleared_context))+first_reg), /* source byte pointer */
     first_reg*sizeof(uint32_t), /* destination byte offset */
-    (last_reg-first_reg+1)*sizeof(uint32_t)); /* byte count */
+    (last_reg-first_reg+1)*sizeof(uint32_t)), /* byte count */
+    cnc_clear_xfer(flags));
 }
 
 /* may sleep */
 int cnc_buffer_run_gate(struct cnc *self)
 {
   /* 0 when the ring holds unplayed data, -ENODATA when it holds none,
-   * -EIO when the play position is unreadable (the sync logs the error).
-   * An unreadable ring is never an empty one, and a stale index decides
-   * nothing (cnc_run_gate_errno). */
+   * -EIO when the engine's state is unknown or the play position is
+   * unreadable (the sync logs the error). An unreadable ring is never an
+   * empty one, and a stale index decides nothing (cnc_run_gate_errno). */
   int ret = cnc_buffer_sync_head(self);
-  return cnc_run_gate_errno(ret, !ret && kfifo_is_empty(&self->pulsebuf_fifo));
+  return cnc_run_gate_errno(cnc_engine_unknown(self), ret,
+                            !ret && kfifo_is_empty(&self->pulsebuf_fifo));
 }
 
 /* may sleep */

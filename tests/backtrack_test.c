@@ -20,7 +20,14 @@
  *     and one ring back once a live feed has wrapped it;
  *   - the run-start gate answers -ENODATA for a readable empty ring and
  *     -EIO for a ring whose play position is unreadable, never -ENODATA
- *     for the latter.
+ *     for the latter;
+ *   - a failed channel-0 transfer (a timeout or a busy channel, or any
+ *     failure of one that changes the ring's state) leaves the engine's
+ *     state unknown, the run-start gate answers -EIO while it is, and only
+ *     a data clear that lands makes it known again;
+ *   - each call site's kind of transfer (a clear's from its flags), the
+ *     halt of a running engine whose state is unknown, and the run start's
+ *     commit, which refuses an engine whose state became unknown.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -192,14 +199,119 @@ static void test_allowed_run_fits_the_history(void)
 
 /* The run-start gate: a readable ring with data runs; a readable empty ring
  * answers -ENODATA; a ring whose play position is unreadable answers -EIO
- * whatever the stale index says, never -ENODATA. */
+ * whatever the stale index says, never -ENODATA; an engine whose state is
+ * unknown answers -EIO with data in a readable ring. */
 static void test_run_gate_unreadable_is_not_empty(void)
 {
-  CHECK(cnc_run_gate_errno(0, false) == 0);
-  CHECK(cnc_run_gate_errno(0, true) == -ENODATA);
-  CHECK(cnc_run_gate_errno(-ETIMEDOUT, true) == -EIO);
-  CHECK(cnc_run_gate_errno(-ETIMEDOUT, false) == -EIO);
-  CHECK(cnc_run_gate_errno(-ENOMEM, true) != -ENODATA);
+  CHECK(cnc_run_gate_errno(false, 0, false) == 0);
+  CHECK(cnc_run_gate_errno(false, 0, true) == -ENODATA);
+  CHECK(cnc_run_gate_errno(false, -ETIMEDOUT, true) == -EIO);
+  CHECK(cnc_run_gate_errno(false, -ETIMEDOUT, false) == -EIO);
+  CHECK(cnc_run_gate_errno(false, -ENOMEM, true) != -ENODATA);
+  CHECK(cnc_run_gate_errno(true, 0, false) == -EIO);
+  CHECK(cnc_run_gate_errno(true, 0, true) == -EIO);
+}
+
+/* The engine's state after a channel-0 transfer. A timeout, or channel 0
+ * still busy with one, leaves it unknown whatever the transfer was for; a
+ * ring-changing transfer that fails any other way leaves it unknown; any
+ * other failure and any other success leave it as it was; only a data
+ * clear that succeeds makes it known again. */
+static void test_engine_state_unknown_until_a_clear(void)
+{
+  /* A head sync (a read) that timed out, then one that found channel 0
+   * still busy. */
+  CHECK(cnc_engine_unknown_next(false, -ETIMEDOUT, false, false));
+  CHECK(cnc_engine_unknown_next(false, -EIO, false, false));
+  /* A tail publish that never reached channel 0; a read that did not. */
+  CHECK(cnc_engine_unknown_next(false, -ENOMEM, true, false));
+  CHECK(!cnc_engine_unknown_next(false, -ENOMEM, false, false));
+  /* Once unknown, a successful publish, a clear that fails, or a read that
+   * fails without reaching channel 0 keeps it. */
+  CHECK(cnc_engine_unknown_next(true, 0, true, false));
+  CHECK(cnc_engine_unknown_next(true, -ENOMEM, true, true));
+  CHECK(cnc_engine_unknown_next(true, -ENOMEM, false, false));
+  /* A data clear that lands makes it known. */
+  CHECK(!cnc_engine_unknown_next(true, 0, true, true));
+}
+
+/* What each call site's transfer does to the ring, as cnc_engine_note takes
+ * it: a clear of the program data resyncs, with or without the step
+ * counters; a clear of the step counters alone leaves the ring alone; a
+ * ring write that fails leaves the state unknown, a read that fails the
+ * same way does not, and a ring write that lands does not resync. */
+static void test_each_transfer_kind(void)
+{
+  CHECK(cnc_clear_xfer(CNC_BUFFER_CLEAR_DATA) == CNC_XFER_CLEARS_RING);
+  CHECK(cnc_clear_xfer(CNC_BUFFER_CLEAR_DATA | CNC_BUFFER_CLEAR_POSITION) == CNC_XFER_CLEARS_RING);
+  CHECK(cnc_clear_xfer(CNC_BUFFER_CLEAR_POSITION) == CNC_XFER_KEEPS_RING);
+  CHECK(cnc_engine_after(false, -ENOMEM, CNC_XFER_CHANGES_RING, STATE_IDLE).unknown);
+  CHECK(!cnc_engine_after(false, -ENOMEM, CNC_XFER_KEEPS_RING, STATE_IDLE).unknown);
+  CHECK(cnc_engine_after(true, 0, CNC_XFER_CHANGES_RING, STATE_IDLE).unknown);
+  CHECK(cnc_engine_after(true, 0, CNC_XFER_KEEPS_RING, STATE_IDLE).unknown);
+  CHECK(!cnc_engine_after(true, 0, CNC_XFER_CLEARS_RING, STATE_IDLE).unknown);
+}
+
+/* An engine whose state becomes or stays unknown is halted only while it
+ * runs: an idle, disabled or faulted driver is left in its state, and a
+ * running engine whose state is known is never halted. */
+static void test_unknown_halts_a_running_engine(void)
+{
+  CHECK(cnc_engine_after(false, -ETIMEDOUT, CNC_XFER_KEEPS_RING, STATE_RUNNING).halt);
+  CHECK(cnc_engine_after(true, 0, CNC_XFER_CHANGES_RING, STATE_RUNNING).halt);
+  CHECK(!cnc_engine_after(false, -ETIMEDOUT, CNC_XFER_KEEPS_RING, STATE_IDLE).halt);
+  CHECK(!cnc_engine_after(false, -ETIMEDOUT, CNC_XFER_KEEPS_RING, STATE_DISABLED).halt);
+  CHECK(!cnc_engine_after(false, -ETIMEDOUT, CNC_XFER_KEEPS_RING, STATE_FAULT).halt);
+  CHECK(!cnc_engine_after(false, 0, CNC_XFER_CHANGES_RING, STATE_RUNNING).halt);
+  CHECK(!cnc_engine_after(false, -ENOMEM, CNC_XFER_KEEPS_RING, STATE_RUNNING).halt);
+}
+
+/* The run start's commit: a fault, a stop that landed while the start ran,
+ * and a state other than idle or disabled refuse it with -EPERM, whether or
+ * not the engine's state is unknown; an engine whose state became unknown
+ * in that window refuses it with -EIO; idle and disabled commit. */
+static void test_run_commit(void)
+{
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, false) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_DISABLED, false) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, true) == -EIO);
+  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, false, STATE_RUNNING, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, false, STATE_FAULT, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, true) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, true) == -EPERM);
+}
+
+/* Played as the module plays it, with each call site's kind: a clear whose
+ * context load times out leaves the fifo reset and the engine on its old
+ * head and tail; the next write's head sync and publish land, and the run
+ * is refused until a clear lands. A publish that times out mid-feed halts
+ * the running engine, and the block the feeder writes again is refused
+ * the same way, so it never plays twice. */
+static void test_failed_transfers_refuse_the_run_until_a_clear(void)
+{
+  struct cnc_engine_verdict v = { false, false };
+  /* The clear's context load times out. */
+  v = cnc_engine_after(v.unknown, -ETIMEDOUT, cnc_clear_xfer(CNC_BUFFER_CLEAR_DATA), STATE_IDLE);
+  /* The next write's head sync and publish land. */
+  v = cnc_engine_after(v.unknown, 0, CNC_XFER_KEEPS_RING, STATE_IDLE);
+  v = cnc_engine_after(v.unknown, 0, CNC_XFER_CHANGES_RING, STATE_IDLE);
+  CHECK(cnc_run_gate_errno(v.unknown, 0, false) == -EIO);
+  /* A clear that lands; the write after it; the run goes. */
+  v = cnc_engine_after(v.unknown, 0, cnc_clear_xfer(CNC_BUFFER_CLEAR_DATA), STATE_IDLE);
+  v = cnc_engine_after(v.unknown, 0, CNC_XFER_CHANGES_RING, STATE_IDLE);
+  CHECK(cnc_run_gate_errno(v.unknown, 0, false) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, v.unknown) == 0);
+  /* A publish that times out mid-feed halts the run; the block written
+   * again lands, and the run is refused. */
+  v = cnc_engine_after(v.unknown, -ETIMEDOUT, CNC_XFER_CHANGES_RING, STATE_RUNNING);
+  CHECK(v.halt);
+  v = cnc_engine_after(v.unknown, 0, CNC_XFER_CHANGES_RING, STATE_IDLE);
+  CHECK(cnc_run_gate_errno(v.unknown, 0, false) == -EIO);
+  /* A clear of the step counters alone does not make it known. */
+  v = cnc_engine_after(v.unknown, 0, cnc_clear_xfer(CNC_BUFFER_CLEAR_POSITION), STATE_IDLE);
+  CHECK(cnc_run_gate_errno(v.unknown, 0, false) == -EIO);
 }
 
 int main(void)
@@ -216,6 +328,11 @@ int main(void)
   test_dead_stop_span();
   test_allowed_run_fits_the_history();
   test_run_gate_unreadable_is_not_empty();
+  test_engine_state_unknown_until_a_clear();
+  test_each_transfer_kind();
+  test_unknown_halts_a_running_engine();
+  test_run_commit();
+  test_failed_transfers_refuse_the_run_until_a_clear();
 
   if (failures) {
     fprintf(stderr, "backtrack_test: %d check(s) failed\n", failures);

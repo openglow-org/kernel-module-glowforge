@@ -29,6 +29,8 @@
  */
 
 #include "cnc_private.h"
+#include "cnc_backtrack.h"
+#include "cnc_feed.h"
 #include "cnc_ramp.h"
 #include "io.h"
 #include "latch_holders.h"
@@ -40,8 +42,12 @@
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/kdebug.h>
+#include <linux/kthread.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/panic_notifier.h>
+#include <linux/sched.h>
 
 /** Module parameters */
 extern int cnc_enabled;
@@ -240,16 +246,16 @@ static int load_sdma_script(struct cnc *self)
 static int verify_sdma_script(struct cnc *self)
 {
   u32 readback[ARRAY_SIZE(sdma_script)];
-  int ret = sdma_fetch_datamem(self->sdma, readback, sizeof(readback),
-    self->sdma_script_origin);
+  int ret = cnc_engine_note(self, sdma_fetch_datamem(self->sdma, readback,
+    sizeof(readback), self->sdma_script_origin), CNC_XFER_KEEPS_RING);
   if (ret) {
     dev_err(self->dev, "failed to read back SDMA script: %d", ret);
     return ret;
   }
   if (memcmp(readback, sdma_script, sizeof(sdma_script)) != 0) {
     dev_warn(self->dev, "SDMA script corrupted (RAM firmware overlap?); reloading");
-    ret = sdma_write_datamem(self->sdma, (void *)sdma_script,
-      sizeof(sdma_script), self->sdma_script_origin);
+    ret = cnc_engine_note(self, sdma_write_datamem(self->sdma, (void *)sdma_script,
+      sizeof(sdma_script), self->sdma_script_origin), CNC_XFER_KEEPS_RING);
   }
   return ret;
 }
@@ -258,7 +264,8 @@ static int verify_sdma_script(struct cnc *self)
 int cnc_get_position(struct cnc *self, struct cnc_position *pos)
 {
   /* Fetch current byte and head position from sdma engine */
-  int ret = sdma_fetch_partial_context(self->sdmac, pos, offsetof(struct sdma_context_data, scratch0), sizeof(*pos));
+  int ret = cnc_engine_note(self, sdma_fetch_partial_context(self->sdmac, pos,
+    offsetof(struct sdma_context_data, scratch0), sizeof(*pos)), CNC_XFER_KEEPS_RING);
   if (ret != 0) {
     return ret;
   }
@@ -417,6 +424,41 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
   self->status.state = next_state;
   self->stop_generation++;
   cnc_notify_state_changed(self);
+}
+
+
+int cnc_engine_note(struct cnc *self, int ret, enum cnc_xfer kind)
+{
+  bool was, now;
+  struct cnc_engine_verdict v;
+  spin_lock_bh(&self->status_lock);
+  was = self->status.engine_unknown;
+  v = cnc_engine_after(was, ret, kind, self->status.state);
+  now = v.unknown;
+  self->status.engine_unknown = now;
+  /* What the engine plays is not what the ring bookkeeping says: stop it
+   * now. _driver_stop takes no channel-0 transfer. */
+  if (v.halt) {
+    _driver_stop(self, STATE_IDLE);
+  }
+  spin_unlock_bh(&self->status_lock);
+  if (now && !was) {
+    dev_err(self->dev, "channel-0 transfer failed (%d): the engine's state is "
+            "unknown, and runs are refused until a data clear lands", ret);
+  } else if (was && !now) {
+    dev_info(self->dev, "data clear landed: the engine's state is known again");
+  }
+  return ret;
+}
+
+
+bool cnc_engine_unknown(struct cnc *self)
+{
+  bool ret;
+  spin_lock_bh(&self->status_lock);
+  ret = self->status.engine_unknown;
+  spin_unlock_bh(&self->status_lock);
+  return ret;
 }
 
 
@@ -725,7 +767,8 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
     regs[1] /* scratch6 */ = (!opts.backward) ? 0x00000001 : 0xFFFFFFFF;
     regs[2] /* scratch7 */ = num_steps;
 
-    ret = sdma_set_regs(self->sdmac, regs, scratch5, sizeof(regs));
+    ret = cnc_engine_note(self, sdma_set_regs(self->sdmac, regs, scratch5, sizeof(regs)),
+                          CNC_XFER_CHANGES_RING);
     if (ret) {
       dev_err(self->dev, "failed to set channel context");
       mutex_unlock(&self->pulsebuf_lock);
@@ -741,7 +784,8 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
      * run. Written on every run, so a ramp stopped short of its waypoint
      * leaves nothing behind for the next one. */
     laser_inhibit = (opts.accelerate && !opts.backward) ? laser_inhibit_bits(self) : 0;
-    ret = sdma_set_reg(self->sdmac, &laser_inhibit, SDMA_CTX_LASER_INHIBIT);
+    ret = cnc_engine_note(self, sdma_set_reg(self->sdmac, &laser_inhibit, SDMA_CTX_LASER_INHIBIT),
+                          CNC_XFER_CHANGES_RING);
     if (ret) {
       dev_err(self->dev, "failed to set the laser inhibit");
       mutex_unlock(&self->pulsebuf_lock);
@@ -773,16 +817,17 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
      * immediately after we release the lock, which will transition the
      * driver to the FAULT state. A stop that landed in the same window (a
      * disable dropped the rail, a halt) is refused the same way: a run
-     * committed over it would play FIRE bits at one spot on a dead rail. */
+     * committed over it would play FIRE bits at one spot on a dead rail.
+     * So is an engine whose state another caller's failed transfer made
+     * unknown in that window (cnc_engine_note). The rule is
+     * cnc_run_commit_errno (cnc_backtrack.h). */
     spin_lock_bh(&self->status_lock);
-    if (self->status.triggered_faults) {
-      ret = -EPERM;
-    } else if (self->stop_generation != stop_gen ||
-               (self->status.state != STATE_IDLE &&
-                self->status.state != STATE_DISABLED)) {
+    ret = cnc_run_commit_errno(self->status.triggered_faults != 0,
+                               self->stop_generation != stop_gen,
+                               self->status.state, self->status.engine_unknown);
+    if (ret == -EPERM && !self->status.triggered_faults) {
       dev_err(self->dev, "run refused: the driver was stopped while starting");
-      ret = -EPERM;
-    } else {
+    } else if (!ret) {
       /* The waypoint action is only meaningful when a waypoint is
        * actually armed (num_steps > 0): scratch7 == 0 never fires. */
       bool waypoint_armed = (num_steps > 0);
@@ -828,8 +873,10 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
     spin_unlock_bh(&self->status_lock);
     mutex_unlock(&self->pulsebuf_lock);
 
-    if (ret == -EPERM) {
-      dev_err(self->dev, "attempt to start in fault state");
+    if (ret) {
+      if (ret == -EPERM) {
+        dev_err(self->dev, "attempt to start in fault state");
+      }
       if (!was_powered) {
         stepper_power_off(self); /* undo the speculative power-on */
       }
@@ -1237,21 +1284,70 @@ static void toggle_charge_pump(struct cnc *self)
 }
 
 
-/* Called in softirq context (soft hrtimer, same domain as the stop logic:
- * if softirqs are starved, this feed starves with them and the hardware
- * HV watchdog disarms the chain instead of being kept alive blind). */
+/* Called in softirq context (soft hrtimer, the stop logic's domain). A
+ * starved softirq starves this feed with it, and the hardware HV watchdog
+ * disarms the chain. Softirqs are not starved by a spin with preemption
+ * off, which starves every process instead, so the feed also needs the
+ * liveness token (cnc_feed.h). */
 static enum hrtimer_restart charge_pump_timer_cb(struct hrtimer *timer)
 {
   struct cnc *self = container_of(timer, struct cnc, charge_pump_timer);
+  enum cnc_state state = self->status.state;
+  u32 now = (u32)jiffies;
   /* Feed the HV watchdog only while a cut is genuinely in progress; if the
    * driver left RUNNING (stop, fault, underrun), let the feed die even when
-   * the synchronous cancel in _driver_stop was skipped. */
-  if (self->status.state != STATE_RUNNING) {
+   * the synchronous cancel in _driver_stop was skipped. A token older than
+   * the lease ends the feed for the rest of this run: the next run start
+   * primes it again (cnc_feed_now). */
+  if (!cnc_feed_now(state, &self->liveness, now)) {
+    if (state == STATE_RUNNING) {
+      dev_err(self->dev, "liveness token %u ms old: the charge-pump feed ends for this run",
+              jiffies_to_msecs(cnc_liveness_age(&self->liveness, now)));
+    }
     return HRTIMER_NORESTART;
   }
   toggle_charge_pump(self);
   hrtimer_forward_now(timer, charge_pump_interval_ktime);
   return HRTIMER_RESTART;
+}
+
+
+/* The liveness token's thread (cnc_feed.h): it stamps the token every
+ * CNC_LIVENESS_STAMP_MS at SCHED_FIFO 50, above the pulse feeder's threads.
+ * A spin with preemption off stops the stamps, and so do a console flush
+ * longer than the lease and FIFO 50 peers or higher real-time tasks
+ * running that long; each ends the feed dark. */
+static int cnc_liveness_thread(void *data)
+{
+  struct cnc *self = data;
+  sched_set_fifo(current);
+  while (!kthread_should_stop()) {
+    cnc_liveness_stamp(&self->liveness, (u32)jiffies);
+    schedule_timeout_interruptible(msecs_to_jiffies(CNC_LIVENESS_STAMP_MS));
+  }
+  return 0;
+}
+
+
+static int cnc_liveness_start(struct cnc *self)
+{
+  struct task_struct *task;
+  cnc_liveness_stamp(&self->liveness, (u32)jiffies);
+  task = kthread_run(cnc_liveness_thread, self, "cnc-liveness");
+  if (IS_ERR(task)) {
+    return PTR_ERR(task);
+  }
+  self->liveness_task = task;
+  return 0;
+}
+
+
+static void cnc_liveness_stop(struct cnc *self)
+{
+  if (self->liveness_task) {
+    kthread_stop(self->liveness_task);
+    self->liveness_task = NULL;
+  }
 }
 
 
@@ -1399,7 +1495,11 @@ u32 cnc_triggered_faults(struct cnc *self)
 
 ssize_t cnc_print_sdma_context(struct cnc *self, char *buf)
 {
-  return sdma_print_context(self->sdma, self->sdma_ch_num, buf);
+  ssize_t n = sdma_print_context(self->sdma, self->sdma_ch_num, buf);
+  if (n < 0) {
+    cnc_engine_note(self, (int)n, CNC_XFER_KEEPS_RING);
+  }
+  return n;
 }
 
 
@@ -1491,14 +1591,14 @@ int cnc_set_motor_lock(struct cnc *self, u32 motor_lock_bits)
   if (motor_lock_bits & MOTOR_LOCK_Y1) { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Y1_STEP])); }
   if (motor_lock_bits & MOTOR_LOCK_Y2) { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Y2_STEP])); }
   if (motor_lock_bits & MOTOR_LOCK_Z)  { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Z_STEP])); }
-  return sdma_set_reg(self->sdmac, &lock_val, ca);
+  return cnc_engine_note(self, sdma_set_reg(self->sdmac, &lock_val, ca), CNC_XFER_KEEPS_RING);
 }
 
 
 u32 cnc_get_motor_lock(struct cnc *self)
 {
   u32 lock_val = 0, retval = 0;
-  if (sdma_get_reg(self->sdmac, &lock_val, ca)) {
+  if (cnc_engine_note(self, sdma_get_reg(self->sdmac, &lock_val, ca), CNC_XFER_KEEPS_RING)) {
     return 0;
   }
   /* Extract bits from the GPIO port bitmask. */
@@ -1653,25 +1753,50 @@ static void beam_detect_latch_reset(struct cnc *self)
 
 
 #if INSTALL_PANIC_HANDLER
-static int cnc_panic_handler(struct notifier_block *nb, unsigned long action, void *data)
+/* The safing a dying kernel can still do. Runs on the atomic panic and die
+ * chains, so this does only what cannot sleep, take a mutex, or wait on
+ * another context:
+ *
+ *   epit_stop()     two register writes. Stops the tick that clocks pulse
+ *                   bytes out of the ring - without it SDMA and EPIT play
+ *                   the rest of the ring out with no kernel alive.
+ *   io_change_pins() direct GPIO writes. Parks the FIRE line Hi-Z, drops
+ *                   the charge pump (so the hardware watchdog cannot be
+ *                   fed and the laser dies within its timeout), asserts
+ *                   the laser latch reset, and de-energizes the steppers.
+ *
+ * Deliberately NOT done: _driver_stop() (cancels an hrtimer, which can wait
+ * on a callback that will never run again, and notifies sysfs), the
+ * regulator (sleeps), and the DMS chain (blocking; SPI and I2C safing).
+ * Taking it twice (an oops, then its panic) repeats the same writes. */
+static void cnc_atomic_safe(struct cnc *self)
 {
-  struct cnc *self = container_of(nb, struct cnc, panic_notifier);
-  /* Runs on the atomic panic chain, so this does only what cannot sleep,
-   * take a mutex, or wait on another context:
-   *
-   *   epit_stop()     two register writes. Stops the tick that clocks pulse
-   *                   bytes out of the ring - without it SDMA and EPIT play
-   *                   the rest of the ring out with no kernel alive.
-   *   io_change_pins() direct GPIO writes. Parks the FIRE line Hi-Z, drops
-   *                   the charge pump (so the hardware watchdog cannot be
-   *                   fed and the laser dies within its timeout), asserts
-   *                   the laser latch reset, and de-energizes the steppers.
-   *
-   * Deliberately NOT done: _driver_stop() (cancels an hrtimer, which can wait
-   * on a callback that will never run again, and notifies sysfs), the
-   * regulator (sleeps), and the DMS chain (blocking; SPI and I2C safing). */
   epit_stop(self->epit);
   io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+}
+
+static int cnc_panic_handler(struct notifier_block *nb, unsigned long action, void *data)
+{
+  cnc_atomic_safe(container_of(nb, struct cnc, panic_notifier));
+  return NOTIFY_DONE;
+}
+
+/* An oops is a panic on this kernel (PANIC_ON_OOPS), but the panic chain
+ * runs only after the oops is printed: the registers, the stack and the
+ * backtrace, written at 115200 with interrupts off, a few tenths of a
+ * second and up to well over a second, while the ring plays on. The die
+ * chain's DIE_OOPS call comes after the oops header (the fault's or the
+ * BUG's own lines, then "Internal error": 3 to 5 lines, about 15 to 25 ms
+ * at 115200) and before the rest, so the engine stops and the outputs
+ * park there. With the panic turned off at run time (root's panic_on_oops
+ * sysctl) the kernel goes on with the engine stopped, FIRE parked and the
+ * latch reset asserted, in a run that still reads running and whose
+ * charge-pump feed goes on; the next stop or halt puts the state right. */
+static int cnc_die_handler(struct notifier_block *nb, unsigned long action, void *data)
+{
+  if (action == DIE_OOPS) {
+    cnc_atomic_safe(container_of(nb, struct cnc, die_notifier));
+  }
   return NOTIFY_DONE;
 }
 #endif
@@ -1869,6 +1994,13 @@ int cnc_probe(struct platform_device *pdev)
    * its check. */
   cnc_interlock_init(&self->interlock, cnc_interlock_drive);
 
+  /* The liveness token's thread, before anything can start a run. */
+  ret = cnc_liveness_start(self);
+  if (ret) {
+    dev_err(&pdev->dev, "failed to start the liveness thread: %d", ret);
+    goto failed_liveness_start;
+  }
+
   /* Create sysfs attributes */
   ret = sysfs_create_group(&pdev->dev.kobj, &cnc_attr_group);
   if (ret < 0) {
@@ -1913,9 +2045,11 @@ int cnc_probe(struct platform_device *pdev)
 #endif
 
 #if INSTALL_PANIC_HANDLER
-  /* Register panic handler */
+  /* Register the panic and oops handlers */
   self->panic_notifier.notifier_call = cnc_panic_handler;
   atomic_notifier_chain_register(&panic_notifier_list, &self->panic_notifier);
+  self->die_notifier.notifier_call = cnc_die_handler;
+  register_die_notifier(&self->die_notifier);
 #endif
 
   /* Start the free-running laser-safety sampler now that the GPIOs are up. */
@@ -1939,6 +2073,8 @@ failed_create_link:
 failed_get_dirent:
   sysfs_remove_group(&pdev->dev.kobj, &cnc_attr_group);
 failed_create_group:
+  cnc_liveness_stop(self);
+failed_liveness_start:
   /* The fault IRQs are devm-owned and would stay live until devres runs,
    * after the GPIOs below are gone: free them now, and no tasklet may run
    * on driver data that is about to be freed. */
@@ -1996,8 +2132,10 @@ void cnc_remove(struct platform_device *pdev)
   hrtimer_cancel(&self->ramp_timer);
   hrtimer_cancel(&self->charge_pump_timer);
   hrtimer_cancel(&self->laser_sample_timer);
+  cnc_liveness_stop(self);
 #if INSTALL_PANIC_HANDLER
   atomic_notifier_chain_unregister(&panic_notifier_list, &self->panic_notifier);
+  unregister_die_notifier(&self->die_notifier);
 #endif
   /* Only now release the hardware. */
   io_release_pwms(&self->laser_pwm, 1);

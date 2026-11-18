@@ -25,6 +25,8 @@
 #define KERNEL_SRC_CNC_PRIVATE_H_
 
 #include "cnc.h"
+#include "cnc_backtrack.h"
+#include "cnc_feed.h"
 #include "cnc_interlock.h"
 #include "cnc_pins.h"
 #include "uapi/glowforge.h"
@@ -42,9 +44,10 @@
 #include <linux/platform_data/dma-imx-sdma.h>
 #include <linux/platform_data/epit-imx.h>
 
-/* If 1, installs a handler that disables all hardware on a kernel panic.
- * SDMA and EPIT run without the ARM core, so a panic mid-cut otherwise leaves
- * the machine playing out the rest of the ring. */
+/* If 1, installs the handlers that stop the engine and park the outputs at
+ * an oops and at a kernel panic. SDMA and EPIT run without the ARM core, so
+ * a panic mid-cut otherwise leaves the machine playing out the rest of the
+ * ring. */
 #define INSTALL_PANIC_HANDLER 1
 
 struct cnc;
@@ -54,8 +57,9 @@ struct cnc;
  *
  * @return 0 on success
  *         -ENODATA if there is no pulse data enqueued,
- *         -EIO if the engine's play position is unreadable (the ring's
- *         state is unknown),
+ *         -EIO if the engine's state is unknown (a channel-0 transfer
+ *         failed since the last data clear that landed; cnc_engine_note)
+ *         or its play position is unreadable,
  *         -EPERM if the driver is in neither the IDLE nor the DISABLED
  *         state (from DISABLED the start powers the steppers on), or if
  *         a stop or a fault occurs while the start runs,
@@ -66,6 +70,20 @@ struct cnc;
  * @note No operation is performed if the driver is already running.
  */
 int cnc_run(struct cnc *self);
+
+/**
+ * Every channel-0 transfer's answer @ret passes through here, with what the
+ * transfer does to the ring (@kind, cnc_backtrack.h). A transfer that timed
+ * out (-ETIMEDOUT) or found channel 0 still busy with one that did (-EIO),
+ * and a transfer that changes the ring's state and fails any other way,
+ * leave the engine's state unknown: a running engine is halted at once (the
+ * halt takes no channel-0 transfer), and every run start is refused with
+ * -EIO until a data clear lands. The rule is cnc_engine_after
+ * (cnc_backtrack.h). Process context only; takes status_lock.
+ *
+ * @return @ret
+ */
+int cnc_engine_note(struct cnc *self, int ret, enum cnc_xfer kind);
 
 /**
  * Begins a controlled deceleration. At the end of the deceleration period,
@@ -103,8 +121,9 @@ int cnc_halt(struct cnc *self);
  *                  too
  *                  -EINVAL if num_steps == 0
  *                  -ENODATA if the ring holds nothing unplayed
- *                  -EIO if the run gate cannot read the engine's play
- *                  position (the ring's state is unknown)
+ *                  -EIO if the engine's state is unknown
+ *                  (cnc_engine_note) or the run gate cannot read its
+ *                  play position
  *                  -ETIMEDOUT if a channel-0 transfer times out at the
  *                  script check or reload, or at a context load (the
  *                  SDMA driver's error, returned as is)
@@ -123,8 +142,9 @@ int cnc_backtrack(struct cnc *self, uint32_t num_steps);
  *                          start powers the steppers on), or if a stop or
  *                          a fault occurs while the start runs
  *                          -ENODATA if there is no pulse data enqueued
- *                          -EIO if the engine's play position is
- *                          unreadable (the ring's state is unknown)
+ *                          -EIO if the engine's state is unknown
+ *                          (cnc_engine_note) or its play position is
+ *                          unreadable
  *                          -ETIMEDOUT if a channel-0 transfer times out
  *                          at the script check or reload, or at a context
  *                          load (the SDMA driver's error, returned as is)
@@ -352,11 +372,18 @@ uint32_t cnc_buffer_fifo_start_phys(struct cnc *self);
 
 /**
  * The run-start gate: 0 if the pulse data buffer holds unplayed data,
- * -ENODATA if it is empty, -EIO if the engine's play position is unreadable.
+ * -ENODATA if it is empty, -EIO if the engine's state is unknown
+ * (cnc_engine_note) or its play position is unreadable.
  * Any nonzero answer refuses a run.
  * May sleep; not safe to call from atomic context.
  */
 int cnc_buffer_run_gate(struct cnc *self);
+
+/**
+ * Whether the engine's state is unknown (cnc_engine_note). Takes
+ * status_lock.
+ */
+bool cnc_engine_unknown(struct cnc *self);
 
 /**
  * Returns the number of bytes available in the pulse data buffer.
@@ -395,15 +422,14 @@ uint32_t cnc_buffer_backtrack_dead_stop(struct cnc *self);
  * If CNC_BUFFER_CLEAR_POSITION is set, only the X, Y, and Z step counters are
  * reset. The enqueued data is not touched.
  *
- * @param flags Flags indicating which attribute to clear (see below)
+ * A data clear that lands makes an unknown engine state known again
+ * (cnc_engine_note).
+ *
+ * @param flags Flags indicating which attribute to clear
+ *              (enum cnc_buffer_clear_flag, cnc_backtrack.h)
  * @return      0 on success, nonzero on error
  */
 int cnc_buffer_clear(struct cnc *self, unsigned int flags);
-/** Flags for cnc_buffer_clear(). */
-enum cnc_buffer_clear_flag {
-  CNC_BUFFER_CLEAR_DATA = 1,
-  CNC_BUFFER_CLEAR_POSITION = 2
-};
 
 struct cnc_status {
   enum cnc_state state:8;
@@ -414,7 +440,8 @@ struct cnc_status {
   unsigned int waypoint_armed:1; /* if 1, a waypoint interrupt (scratch7) is outstanding */
   unsigned int running_backward:1; /* if 1, the current run consumes the ring backward */
   unsigned int streaming:1; /* if 1, a feeder declared live streaming: end-of-data is an underrun */
-  unsigned int reserved:10;
+  unsigned int engine_unknown:1; /* if 1, a failed channel-0 transfer left the engine's state unknown (cnc_engine_note) */
+  unsigned int reserved:9;
 } __attribute__((packed));
 
 
@@ -528,6 +555,9 @@ struct cnc {
   struct hrtimer ramp_timer;
   /** Toggles the charge pump input during a cut to keep the laser on. */
   struct hrtimer charge_pump_timer;
+  /** The liveness token (cnc_feed.h) and the thread that stamps it. */
+  struct cnc_liveness liveness;
+  struct task_struct *liveness_task;
   /** Free-running timer that samples the LASER_ON / LASER_PGOOD inputs. */
   struct hrtimer laser_sample_timer;
   /** Drives INTERLOCK_LATCH_RESET from the remote-interlock switch state. */
@@ -546,6 +576,8 @@ struct cnc {
 #if INSTALL_PANIC_HANDLER
   /** Allows us to shut everything down if there's a panic */
   struct notifier_block panic_notifier;
+  /** The same safing at an oops, after the oops header and before the rest */
+  struct notifier_block die_notifier;
 #endif
 };
 

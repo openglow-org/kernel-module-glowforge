@@ -10,7 +10,7 @@ CFLAGS  ?= -O2
 CFLAGS  += -std=gnu11 -Wall -Wextra -Werror -I../src
 
 TESTS = interlock_test backtrack_test pic_stats_test heater_lease_test pic_reply_test head_format_test \
-	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test pwm_duty_test
+	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test pwm_duty_test feed_test
 
 .PHONY: all check clean
 
@@ -22,7 +22,7 @@ all: $(TESTS)
 interlock_test: interlock_test.c ../src/cnc_interlock.c ../src/cnc_interlock.h
 	$(CC) $(CFLAGS) -o $@ interlock_test.c ../src/cnc_interlock.c
 
-backtrack_test: backtrack_test.c ../src/cnc_backtrack.h
+backtrack_test: backtrack_test.c ../src/cnc_backtrack.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ backtrack_test.c
 
 ramp_test: ramp_test.c ../src/cnc_ramp.h
@@ -60,8 +60,14 @@ head_verify_test: head_verify_test.c ../src/head_verify.h
 latch_holders_test: latch_holders_test.c ../src/latch_holders.h
 	$(CC) $(CFLAGS) -o $@ latch_holders_test.c
 
+feed_test: feed_test.c ../src/cnc_feed.h ../src/uapi/glowforge.h
+	$(CC) $(CFLAGS) -o $@ feed_test.c
+
+# channel0_lint.pl: every channel-0 transfer in src/cnc*.c reaches
+# cnc_engine_note with its call site's kind.
 check: all
 	@set -e; for t in $(TESTS); do ./$$t; done
+	@perl channel0_lint.pl ../src
 
 clean:
 	rm -f $(TESTS) sdma.asm.h
