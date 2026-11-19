@@ -26,11 +26,14 @@ jobs:
           make -C tests clean
           CFLAGS="-O0 -g -fsanitize=undefined -fno-sanitize-recover=undefined" make -C tests check
 
-  # Cross-compile the module against the same kernel the image ships:
-  # linux-fslc 6.12 with the Glowforge BSP overlay (EPIT/SDMA API
-  # patches + config fragment) from meta-openglow, mirroring the
-  # recipe's KCFLAGS=-Werror. Compile coverage only - runtime
-  # validation happens on the bench image.
+  # Cross-compile the module against the kernel revision the image builds:
+  # linux-fslc at the SRCREV of meta-freescale's linux-fslc_6.12.bb, at the
+  # meta-freescale commit forgefirm's kas lock names, with the Glowforge
+  # BSP overlay (EPIT/SDMA API patches + config fragment) from
+  # meta-openglow's branch head (the BSP of the next image), mirroring the
+  # recipe's KCFLAGS=-Werror. The patches go on with git apply, which
+  # takes a patch only as written (no fuzz), as the image build does.
+  # Compile coverage only - runtime validation happens on the bench image.
   module:
     runs-on: ubuntu-latest
     steps:
@@ -43,11 +46,43 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-arm-linux-gnueabihf flex bison bc libssl-dev
 
-      - name: Fetch linux-fslc 6.12
+      - name: Fetch forgefirm's kas lock
+        uses: actions/checkout@v4
+        with:
+          repository: openglow-org/forgefirm
+          ref: ${{ (github.ref_name == 'next' || github.base_ref == 'next') && 'next' || 'master' }}
+          path: forgefirm
+          fetch-depth: 1
+          sparse-checkout: kas
+
+      - name: The meta-freescale commit the kas lock names
+        id: lock
+        run: |
+          rev=$(awk '$1 == "meta-freescale:" { f = 1; next } f && $1 == "commit:" { print $2; exit } f && /^    [^ ]/ { f = 0 }' forgefirm/kas/forgefirm-glowforge.lock.yml)
+          echo "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "the kas lock names no meta-freescale commit"; exit 1; }
+          echo "meta-freescale=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch meta-freescale at that commit
+        uses: actions/checkout@v4
+        with:
+          repository: Freescale/meta-freescale
+          ref: ${{ steps.lock.outputs.meta-freescale }}
+          path: meta-freescale
+          fetch-depth: 1
+          sparse-checkout: recipes-kernel/linux
+
+      - name: The linux-fslc revision linux-fslc_6.12.bb names
+        id: kernel
+        run: |
+          rev=$(sed -n 's/^SRCREV = "\([0-9a-f]\{40\}\)"$/\1/p' meta-freescale/recipes-kernel/linux/linux-fslc_6.12.bb)
+          echo "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "linux-fslc_6.12.bb names no SRCREV"; exit 1; }
+          echo "srcrev=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch linux-fslc at that revision
         uses: actions/checkout@v4
         with:
           repository: Freescale/linux-fslc
-          ref: 6.12.x+fslc
+          ref: ${{ steps.kernel.outputs.srcrev }}
           path: kernel
           fetch-depth: 1
 
@@ -59,13 +94,15 @@ jobs:
           path: meta-openglow
           fetch-depth: 1
 
-      - name: Overlay + patch the kernel
+      - name: Overlay + patch the kernel (git apply, no fuzz)
         run: |
           BSP=meta-openglow/meta-glowforge-bsp/recipes-kernel/linux/linux-fslc
           cp -r "$BSP/git/." kernel/
           cd kernel
           for p in "../$BSP"/0*.patch; do
-            patch -p1 < "$p"
+            echo "${p##*/}"
+            git apply --check "$p"
+            git apply "$p"
           done
 
       - name: Configure (imx_v6_v7 + glowforge fragment) and modules_prepare
