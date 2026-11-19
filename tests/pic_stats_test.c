@@ -903,6 +903,31 @@ static const struct pic_bus_ops fp_ops_pre = {
   .pre_close = fp_pre,
 };
 
+/* The driver's pre-close (pic.c's pic_bus_op_zero): every output written
+ * zero in one write, read back, through the bus's transfer. */
+static int fp_zero_outputs(void *ctx)
+{
+  static const pic_value zeros[PIC_NUM_OUTPUT_REGISTERS] = {0};
+  struct fake_pic *p = ctx;
+  struct pic_transaction tx[2 * PIC_NUM_OUTPUT_REGISTERS];
+  uint8_t rx[sizeof(tx)];
+
+  p->pre_runs++;
+  p->pre_locked = p->locked;
+  p->closed_at_pre = p->bus->closed;
+  fp_step(p, 'Z');
+  pic_frame_verified_write(tx, PIC_FIRST_OUTPUT_REGISTER, zeros, PIC_NUM_OUTPUT_REGISTERS);
+  return pic_bus_transfer(p->bus, &fp_ops, p, tx, rx, sizeof(tx));
+}
+
+static const struct pic_bus_ops fp_ops_zero = {
+  .lock = fp_lock,
+  .unlock = fp_unlock,
+  .xfer = fp_xfer,
+  .restore = fp_restore,
+  .pre_close = fp_zero_outputs,
+};
+
 /* A fake PIC @pend bytes into a transaction whose command was @cmd, on the
  * open bus @b. */
 static void fp_up(struct fake_pic *p, struct pic_bus *b, int pend, uint8_t cmd)
@@ -1003,6 +1028,27 @@ static void test_bus(void)
   p.pre_ret = -5;
   CHECK(pic_bus_close(&b, &fp_ops_pre, &p) == -5 && b.closed && strcmp(p.steps, "LPU") == 0);
   CHECK(p.pre_runs == 1 && p.pre_locked && p.closed_at_pre == 0);
+
+  /* The driver's zero as the pre-close: its frames go out in the close's
+   * hold, on the open bus, before the flag; the PIC's outputs and the
+   * bus's record of them are zero after it, and nothing is sent after. */
+  fp_up(&p, &b, 0, 0);
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &x_run, 1);
+  CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == 0 && p.regs[PIC_REG_STEP_DAC_X] == 135);
+  p.nsteps = 0;
+  CHECK(pic_bus_close(&b, &fp_ops_zero, &p) == 0 && b.closed && strcmp(p.steps, "LZXU") == 0);
+  CHECK(p.pre_runs == 1 && p.pre_locked && p.closed_at_pre == 0);
+  {
+    pic_value outs[PIC_NUM_OUTPUT_REGISTERS];
+    int r, nonzero = 0;
+    pic_bus_outputs(&b, outs);
+    for (r = 0; r < PIC_NUM_OUTPUT_REGISTERS; r++) {
+      nonzero += p.regs[PIC_FIRST_OUTPUT_REGISTER + r] != 0 || outs[r] != 0;
+    }
+    CHECK(nonzero == 0);
+  }
+  xfers = p.xfers;
+  CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == -ESHUTDOWN && p.xfers == xfers);
 }
 
 /* The resync (src/pic_bus.h), handed a transfer buffer that holds writes:
@@ -1212,7 +1258,10 @@ static void test_recover(void)
 }
 
 /* The shutdown's order (src/pic_bus.h): the sampler stopped, then the bus
- * closed, then the LED queue flushed. */
+ * closed with the driver's zero as its pre-close (pic_bus_close: the lock
+ * taken, the outputs written zero on the open bus, the flag set, the lock
+ * released), then the LED queue flushed. */
+static struct pic_bus c_bus;
 static void close_step(void *ctx, char c)
 {
   char *s = ctx;
@@ -1221,7 +1270,11 @@ static void close_step(void *ctx, char c)
   s[n + 1] = '\0';
 }
 static void c_stop(void *ctx) { close_step(ctx, 'S'); }
-static void c_close(void *ctx) { close_step(ctx, 'C'); }
+static void c_lock(void *ctx) { close_step(ctx, 'L'); }
+static void c_unlock(void *ctx) { close_step(ctx, c_bus.closed ? 'U' : 'u'); }
+static int c_zero(void *ctx) { close_step(ctx, c_bus.closed ? 'z' : 'Z'); return 0; }
+static const struct pic_bus_ops c_bus_ops = { .lock = c_lock, .unlock = c_unlock, .pre_close = c_zero };
+static void c_close(void *ctx) { (void)pic_bus_close(&c_bus, &c_bus_ops, ctx); }
 static void c_flush(void *ctx) { close_step(ctx, 'F'); }
 
 static void test_close(void)
@@ -1229,8 +1282,9 @@ static void test_close(void)
   static const struct pic_close_ops ops = { .stop_sampler = c_stop, .close_bus = c_close, .flush_leds = c_flush };
   char steps[8] = "";
 
+  memset(&c_bus, 0, sizeof(c_bus));
   pic_close(&ops, steps);
-  CHECK(strcmp(steps, "SCF") == 0);
+  CHECK(strcmp(steps, "SLZUF") == 0 && c_bus.closed);
 }
 
 int main(void)

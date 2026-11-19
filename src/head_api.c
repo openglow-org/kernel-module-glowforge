@@ -194,6 +194,23 @@ DEFINE_HEAD_RW_DWORD_ATTR(ATTR_WHITE_LED, HEAD_REG_WHITE_LED);
 DEFINE_HEAD_RW_DWORD_ATTR(ATTR_UV_LED, HEAD_REG_UV_LED);
 DEFINE_HEAD_RW_DWORD_ATTR(ATTR_MEASURE_LASER, HEAD_REG_MSR_LASER);
 
+/* A write of 1 takes the head to its safe state (head_make_safe): the
+ * lens driver disabled at low current, the measuring laser and the UV LED
+ * off. The control daemon writes it at every controller exit, since a
+ * controller that leaves holds none of the pulse device's closes. It runs
+ * after the shutdown too, as a retry of its steps. The write fails with
+ * the first step's error that did not hold. */
+static ssize_t head_safe_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  struct head_data *self = i2c_get_clientdata(to_i2c_client(dev));
+  int ret;
+  if (!head_safe_asked(buf, count))
+    return -EINVAL;
+  ret = head_make_safe(self);
+  return ret < 0 ? ret : count;
+}
+DEFINE_DEVICE_ATTR(ATTR_HEAD_SAFE, S_IWUSR, NULL, head_safe_store);
+
 static struct attribute *head_attrs[] = {
   DEV_ATTR_PTR(ATTR_INFO),
   DEV_ATTR_PTR(ATTR_HALL_SENSOR),
@@ -215,6 +232,7 @@ static struct attribute *head_attrs[] = {
   DEV_ATTR_PTR(ATTR_WHITE_LED),
   DEV_ATTR_PTR(ATTR_UV_LED),
   DEV_ATTR_PTR(ATTR_MEASURE_LASER),
+  DEV_ATTR_PTR(ATTR_HEAD_SAFE),
   NULL
 };
 

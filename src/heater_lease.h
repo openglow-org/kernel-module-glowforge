@@ -10,6 +10,12 @@
  * heater's software PWM looks at the lease on every edge, so a lapsed
  * heater is off within one PWM period of its lease's end.
  *
+ * The TEC, the loop's other heat pump, is an on/off output under the same
+ * lease: on holds only for the lease after the write that set it, off
+ * needs none, and the heater's timer looks at the TEC's lease on every
+ * edge too (thermal_lease_edge, in thermal_safe.h), so a TEC nobody writes
+ * again is off within one heater PWM period of its lease's end.
+ *
  * Free of kernel dependencies so it builds and is tested on the host.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
@@ -151,6 +157,16 @@ static inline int heater_pwm_edge(unsigned short *duty, long long until_ns, long
     *next_ns = heater_pwm_interval_ns(*next_level ? d : HEATER_DUTY_MAX - d);
   }
   return lapsed;
+}
+
+/** A TEC write of @on (0 or 1) at @now_ns, for a lease of @lease_ms: on
+ *  starts a new lease, off leaves the lease's end where it was (the
+ *  heater's rule, heater_lease_write). The caller holds whatever guards
+ *  @tec and @until_ns. */
+static inline void tec_lease_write(unsigned short *tec, long long *until_ns, int on,
+                                   long long now_ns, unsigned int lease_ms)
+{
+  heater_lease_write(tec, until_ns, on ? 1 : 0, now_ns, lease_ms);
 }
 
 #endif

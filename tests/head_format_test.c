@@ -6,7 +6,15 @@
  * (src/head_format.h): a register reads as a decimal line and a failed
  * read as its errno, never as a number; the beam detector's coefficients
  * read as five four-digit hex words, and the first failed read ends them,
- * with no partial line and no read after it.
+ * with no partial line and no read after it. The safe attribute takes a 1
+ * and refuses anything else. Once the head's shutdown has run, an emitter or
+ * lens write is refused with -ESHUTDOWN and any other write is taken. And
+ * the head's safe state and shutdown (src/head_safe.h), over the driver's
+ * recorded steps: every step in one hold of the lock; at the shutdown the
+ * mark first, so a writer waiting at any step is refused; every step tried
+ * and the first failing step's error returned. The safe state takes no
+ * mark, so it runs its steps after the shutdown's as well (teardown_lint
+ * holds head_make_safe to that one call).
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -17,6 +25,7 @@
  * (at your option) any later version.
  */
 #include "head_format.h"
+#include "head_safe.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -55,8 +64,101 @@ static int read_word(void *ctx, int reg)
   }
 }
 
+/* The safe attribute: a 1 (a newline after it or not) asks for the safe
+ * state; a 0, any other byte and an empty write do not. */
+static void test_safe_asked(void)
+{
+  CHECK(head_safe_asked("1", 1));
+  CHECK(head_safe_asked("1\n", 2));
+  CHECK(!head_safe_asked("0", 1));
+  CHECK(!head_safe_asked("0\n", 2));
+  CHECK(!head_safe_asked("2", 1));
+  CHECK(!head_safe_asked("safe", 4));
+  CHECK(!head_safe_asked("1", 0));
+}
+
+/* After the head's shutdown: the emitter and lens writes refused, the rest
+ * taken; before it, every write taken. */
+static void test_write_refused(void)
+{
+  CHECK(head_write_refused(1, 1) == -ESHUTDOWN);
+  CHECK(head_write_refused(1, 0) == 0);
+  CHECK(head_write_refused(0, 1) == 0);
+  CHECK(head_write_refused(0, 0) == 0);
+}
+
+/* The driver's steps, recorded: the lock '(' and ')', the log 'S', the
+ * lens 'Z', the laser 'L', the UV LED 'U'. At each step a writer that waits
+ * for the lock is answered as head_write_refused answers it with the mark
+ * as it stands; one let through is counted. */
+static char hs[16];
+static int hn, h_mark, h_locked, h_let_through, h_unlocked;
+static const char *h_fail;      /* the steps that fail, each with its own errno */
+
+static void hstep(char c)
+{
+  if (hn < (int)sizeof(hs) - 1) {
+    hs[hn++] = c;
+    hs[hn] = '\0';
+  }
+}
+static void h_lock(void *ctx) { (void)ctx; h_locked = 1; hstep('('); }
+static void h_unlock(void *ctx) { (void)ctx; h_locked = 0; hstep(')'); }
+static void h_say(void *ctx) { (void)ctx; hstep('S'); }
+static int h_do(char c)
+{
+  hstep(c);
+  h_unlocked += !h_locked;
+  h_let_through += head_write_refused(h_mark, 1) == 0;
+  if (!h_fail || !strchr(h_fail, c))
+    return 0;
+  return c == 'Z' ? -EIO : c == 'L' ? -EREMOTEIO : -ENXIO;
+}
+static int h_lens(void *ctx) { (void)ctx; return h_do('Z'); }
+static int h_laser(void *ctx) { (void)ctx; return h_do('L'); }
+static int h_uv(void *ctx) { (void)ctx; return h_do('U'); }
+static const struct head_safe_ops h_ops = {
+  .lock = h_lock, .unlock = h_unlock, .say = h_say,
+  .lens_off = h_lens, .laser_off = h_laser, .uv_off = h_uv,
+};
+
+static void h_reset(int mark, const char *fail)
+{
+  hn = 0;
+  hs[0] = '\0';
+  h_mark = mark;
+  h_locked = h_let_through = h_unlocked = 0;
+  h_fail = fail;
+}
+
+static void test_safe_sequences(void)
+{
+  h_reset(0, NULL);
+  CHECK(head_safe_shutdown(&h_ops, NULL, &h_mark) == 0);
+  CHECK(strcmp(hs, "(SZLU)") == 0 && h_mark == 1 && h_unlocked == 0 && h_let_through == 0);
+
+  h_reset(0, "L");
+  CHECK(head_safe_shutdown(&h_ops, NULL, &h_mark) == -EREMOTEIO && strcmp(hs, "(SZLU)") == 0);
+
+  h_reset(0, NULL);
+  CHECK(head_safe_make(&h_ops, NULL) == 0);
+  CHECK(strcmp(hs, "(SZLU)") == 0 && h_unlocked == 0);
+
+  /* A step that fails, and every step still tried: its error. Two that
+   * fail: the first one's. */
+  h_reset(0, "Z");
+  CHECK(head_safe_make(&h_ops, NULL) == -EIO && strcmp(hs, "(SZLU)") == 0);
+  h_reset(0, "ZU");
+  CHECK(head_safe_make(&h_ops, NULL) == -EIO && strcmp(hs, "(SZLU)") == 0);
+  h_reset(0, "LU");
+  CHECK(head_safe_shutdown(&h_ops, NULL, &h_mark) == -EREMOTEIO && strcmp(hs, "(SZLU)") == 0);
+}
+
 int main(void)
 {
+  test_safe_asked();
+  test_write_refused();
+  test_safe_sequences();
   static const int regs[HEAD_BEAM_COEFFS] = { 0x22, 0x24, 0x26, 0x28, 0x2a };
   struct fake_head h = { -1, 0 };
   char buf[64];

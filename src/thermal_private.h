@@ -26,21 +26,13 @@
 
 #include "io.h"
 #include "notifiers.h"
+#include "thermal_pins.h"
+#include "thermal_safe.h"
 #include <linux/platform_device.h>
 #include <linux/hrtimer.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
-
-enum {
-  PIN_WATER_PUMP,
-  PIN_WATER_HEATER,
-  PIN_TEC,
-  PIN_INTAKE1_TACH,
-  PIN_INTAKE2_TACH,
-  PIN_EXHAUST_TACH,
-  THERMAL_NUM_GPIO_PINS
-};
 
 enum {
   PWM_INTAKE,
@@ -83,21 +75,25 @@ struct thermal {
   struct mutex pwm_lock;
   /** Heater control uses a low frequency PWM controlled by software. */
   struct hrtimer heater_pwm_timer;
-  /** Heater PWM duty cycle; 0=0%, 65535=100% */
-  u16 heater_duty_fraction;
-  /** The heater's lease (heater_lease.h): the duty and the lease's end
-   *  change together under this lock, taken from the timer's hard IRQ too. */
+  /** The heat sources' leased levels (thermal_safe.h): the heater's duty
+   *  (0 to 65535) and the TEC's state, their leases' ends and lapse
+   *  counts, and the shutdown's stop, under heater_lock, which the timer
+   *  takes from its hard IRQ too; the flags its holder saved. */
+  struct thermal_leases leases;
   spinlock_t heater_lock;
-  s64 heater_until_ns;
+  unsigned long heater_lock_flags;
   unsigned int heater_lease_ms;
-  /** Leases that ran out with the heater on, since the module loaded. */
-  u32 heater_lapses;
-  /** Names a lapse in the log, out of the timer's hard IRQ. */
+  /** Names a lapse in the log, out of the timer's hard IRQ; the counts
+   *  last named (the work's own). */
   struct work_struct heater_lapse_work;
+  u32 heater_lapses_said;
+  u32 tec_lapses_said;
   /** Tach data. */
   struct tach_channel tachs[THERMAL_NUM_TACH_SIGNALS];
   /** Notifiers */
   struct notifier_block dms_notifier;
+  struct notifier_block panic_notifier;
+  struct notifier_block die_notifier;
 };
 
 #endif

@@ -85,6 +85,11 @@ struct head_data {
         struct device *dev;
         /** Lock to ensure mutually exclusive access */
         struct mutex lock;
+        /** Set by the shutdown, in the hold of the lock that then makes
+         *  the head safe: the emitter and lens writes are refused from then
+         *  on (head_write_refused); the safe state's own steps still run
+         *  (head_safe.h). Under the lock. */
+        int shut_down;
         /** Notifiers */
         struct notifier_block dms_notifier;
 };
@@ -100,5 +105,9 @@ int head_read_i2c_word(struct i2c_client *client, int reg);
  * cleared (@set) through the group's modifier addresses. */
 int head_write_word_held(struct i2c_client *client, int reg, uint16_t value);
 int head_write_bits_held(struct i2c_client *client, int grp, uint8_t bits, int set);
+/* The head's safe state (head.c): the lens driver disabled at low current,
+ * the measuring laser and the UV LED off. Every step is tried; returns 0,
+ * or the first step's negative errno that did not hold. */
+int head_make_safe(struct head_data *self);
 
 #endif

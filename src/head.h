@@ -32,4 +32,6 @@ int head_probe(struct i2c_client *client);
 
 void head_remove(struct i2c_client *client);
 
+void head_shutdown(struct i2c_client *client);
+
 #endif

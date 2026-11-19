@@ -114,6 +114,7 @@
 #define ATTR_HEATER_LAPSES        heater_lapses
 #define ATTR_WATER_PUMP_ON        water_pump_on
 #define ATTR_TEC_ON               tec_on
+#define ATTR_TEC_LAPSES           tec_lapses
 #define ATTR_WATER_TEMP_1         water_temp_1
 #define ATTR_WATER_TEMP_2         water_temp_2
 
@@ -137,6 +138,7 @@
 #define ATTR_WHITE_LED            white_led
 #define ATTR_UV_LED               uv_led
 #define ATTR_MEASURE_LASER        measure_laser
+#define ATTR_HEAD_SAFE            safe
 
 /**
  * Expected value of PIC register 0.

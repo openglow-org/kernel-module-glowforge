@@ -17,9 +17,9 @@
 #   - the dead-man close does not halt in every state;
 #   - a step frequency or ramp rate setter does not refuse while a start
 #     holds the claim;
-#   - the run start does not take the claim, or does not give it back after
-#     the claimed start returns, undo included, or can return any other way
-#     once it holds the claim;
+#   - the run start does not take the claim (once the reboot stop's refusal
+#     passes), or does not give it back after the claimed start returns,
+#     undo included, or can return any other way once it holds the claim;
 #   - the commit does not decide under status_lock, taken just before it,
 #     with the fault from cnc_start_faulted (latched, pending or on the
 #     line, the lines read by _cnc_live_faults) and the stop from
@@ -67,16 +67,16 @@ my %rules = (
   'cnc.c:cnc_set_step_frequency' => [ $rates ],
   'cnc.c:cnc_set_ramp_rate_hz_per_s' => [ $rates ],
   'cnc.c:cnc_run_with_options' => [
-    qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_start_claim\(&self->start,\s*self->status\.state,\s*&stop_gen\);/,
+    qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_shutdown_errno\(self->status\.shut_down\);\s*if\s*\(!ret\)\s*\{\s*ret\s*=\s*cnc_start_claim\(&self->start,\s*self->status\.state,\s*&stop_gen\);/,
     qr/spin_unlock_bh\(&self->status_lock\);\s*if\s*\(ret\)\s*\{\s*return\s+ret;\s*\}\s*ret\s*=\s*cnc_run_claimed\(self,\s*opts,\s*stop_gen\);\s*spin_lock_bh\(&self->status_lock\);\s*cnc_start_release\(&self->start\);\s*spin_unlock_bh\(&self->status_lock\);\s*return\s+ret;\s*\}\s*$/,
     [ qr/\breturn\b/, 2 ] ],
   'cnc.c:cnc_run_claimed' => [
-    qr/spin_lock_bh\(&self->status_lock\);\s*faulted\s*=\s*cnc_start_faulted\(self->status\.triggered_faults,\s*\(u32\)self->pending_faults,\s*_cnc_live_faults\(self\),\s*self->ignored_faults\);\s*ret\s*=\s*cnc_run_commit_errno\(faulted,\s*cnc_start_stopped\(&self->start,\s*stop_gen\),\s*self->status\.state,\s*self->status\.engine_unknown\);/,
+    qr/spin_lock_bh\(&self->status_lock\);\s*faulted\s*=\s*cnc_start_faulted\(self->status\.triggered_faults,\s*\(u32\)self->pending_faults,\s*_cnc_live_faults\(self\),\s*self->ignored_faults\);\s*ret\s*=\s*cnc_run_commit_errno\(faulted,\s*cnc_start_stopped\(&self->start,\s*stop_gen\),\s*self->status\.state,\s*self->status\.engine_unknown,\s*self->status\.shut_down\);/,
     qr/\}\s*else\s+if\s*\(!ret\)\s*\{\s*bool\s+waypoint_armed\s*=\s*\(num_steps\s*>\s*0\);\s*self->status\.state\s*=\s*STATE_RUNNING;/,
     qr/self->status\.state\s*=\s*STATE_RUNNING;/,
     qr/if\s*\(!opts\.preserve_power\)\s*\{\s*io_pwm_write_sample\(&self->laser_pwm,\s*LASER_PWM_IDLE_SAMPLE\);\s*\}(?:(?!sdma_set_channel_priority|spin_lock_bh|epit_start).)*spin_lock_bh\(&self->status_lock\);\s*faulted\s*=/s,
     qr/sdma_set_channel_priority\(/,
-    qr/if\s*\(ret\s*&&\s*!was_powered\)\s*\{\s*stepper_power_off\(self\);\s*\}\s*return\s+ret;\s*\}\s*$/ ],
+    qr/if\s*\(ret\s*&&\s*ret\s*!=\s*-ESHUTDOWN\s*&&\s*!was_powered\)\s*\{\s*stepper_power_off\(self\);\s*\}\s*return\s+ret;\s*\}\s*$/ ],
   'cnc.c:_cnc_live_faults' => [
     qr/u32\s+live\s*=\s*0;\s*int\s+i;\s*for\s*\(i\s*=\s*0;\s*i\s*<\s*NUM_STEPPER_FAULT_SIGNALS;\s*i\+\+\)\s*\{\s*if\s*\(gpio_get_value\(self->gpios\[stepper_fault_gpios\[i\]\]\)\s*==\s*0\)\s*\{\s*live\s*\|=\s*\(1\s*<<\s*i\);\s*\}\s*\}\s*return\s+live;\s*\}\s*$/ ],
   'cnc.c:cnc_run' => [ qr/\.preserve_power\s*=\s*false\s*\}/ ],

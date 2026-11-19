@@ -38,7 +38,11 @@
  *     next; a stop request between a claim and its commit refuses the
  *     commit, across the generation's wrap;
  *   - a stepper fault refuses the commit latched, pending in its tasklet,
- *     or only on its line, unless that line is ignored.
+ *     or only on its line, unless that line is ignored;
+ *   - the reboot stop: once it has run, an enable and a run start are
+ *     refused with -ESHUTDOWN at their start and in their commits, every
+ *     stop takes the shutdown pin set, and the stop leaves the state
+ *     disabled, a fault kept as a fault.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -326,15 +330,44 @@ static void test_unknown_halts_a_running_engine(void)
  * in that window refuses it with -EIO; idle and disabled commit. */
 static void test_run_commit(void)
 {
-  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, false) == 0);
-  CHECK(cnc_run_commit_errno(false, false, STATE_DISABLED, false) == 0);
-  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, true) == -EIO);
-  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, false) == -EPERM);
-  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, false) == -EPERM);
-  CHECK(cnc_run_commit_errno(false, false, STATE_RUNNING, false) == -EPERM);
-  CHECK(cnc_run_commit_errno(false, false, STATE_FAULT, false) == -EPERM);
-  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, true) == -EPERM);
-  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, true) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, false, false) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_DISABLED, false, false) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, true, false) == -EIO);
+  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, false, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, false, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, false, STATE_RUNNING, false, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, false, STATE_FAULT, false, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(true, false, STATE_IDLE, true, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, true, false) == -EPERM);
+}
+
+/* The reboot stop. Once it has run, an enable and a run start are refused
+ * at their start and in their commits with -ESHUTDOWN, ahead of every
+ * other answer, so a start that was under way when it landed is refused
+ * too. Every stop then takes the shutdown pin set; before it only a
+ * disable's does. The stop leaves the state disabled from any state but a
+ * fault, which stays a fault. */
+static void test_reboot_stop(void)
+{
+  enum cnc_state s;
+
+  CHECK(cnc_shutdown_errno(false) == 0);
+  CHECK(cnc_shutdown_errno(true) == -ESHUTDOWN);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, false, true) == -ESHUTDOWN);
+  CHECK(cnc_run_commit_errno(true, true, STATE_FAULT, true, true) == -ESHUTDOWN);
+  CHECK(cnc_enable_commit_errno(false, false) == 0);
+  CHECK(cnc_enable_commit_errno(true, false) == -EPERM);
+  CHECK(cnc_enable_commit_errno(false, true) == -ESHUTDOWN);
+  CHECK(cnc_enable_commit_errno(true, true) == -ESHUTDOWN);
+
+  CHECK(cnc_stop_takes_shutdown_pins(STATE_DISABLED, false));
+  CHECK(!cnc_stop_takes_shutdown_pins(STATE_IDLE, false));
+  CHECK(!cnc_stop_takes_shutdown_pins(STATE_FAULT, false));
+  for (s = STATE_IDLE; s <= STATE_UNDERRUN; s++) {
+    CHECK(cnc_stop_takes_shutdown_pins(s, true));
+    CHECK(cnc_reboot_stop_state(s) == (s == STATE_FAULT ? STATE_FAULT : STATE_DISABLED));
+    CHECK(cnc_stop_takes_shutdown_pins(cnc_reboot_stop_state(s), true));
+  }
 }
 
 /* The run start's claim, played as two writers would: while start A holds
@@ -350,7 +383,7 @@ static void test_one_run_start_at_a_time(void)
   CHECK(cnc_start_claim(&s, STATE_IDLE, &a) == 0);
   CHECK(cnc_start_claim(&s, STATE_IDLE, &b) == -EPERM);
   CHECK(cnc_start_rates_errno(&s, STATE_IDLE) == -EBUSY);
-  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, a), STATE_IDLE, false) == 0);
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, a), STATE_IDLE, false, false) == 0);
   cnc_start_release(&s);
   CHECK(cnc_start_rates_errno(&s, STATE_IDLE) == 0);
   CHECK(cnc_start_rates_errno(&s, STATE_RUNNING) == -EBUSY);
@@ -374,9 +407,9 @@ static void test_a_stop_refuses_the_start_in_flight(void)
   cnc_start_stop(&s);
   CHECK(cnc_start_claim(&s, STATE_IDLE, &gen) == 0);
   CHECK(!cnc_start_stopped(&s, gen));
-  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false) == 0);
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false, false) == 0);
   cnc_start_stop(&s);
-  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false) == -EPERM);
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false, false) == -EPERM);
   cnc_start_release(&s);
 }
 
@@ -412,7 +445,7 @@ static void test_failed_transfers_refuse_the_run_until_a_clear(void)
   v = cnc_engine_after(v.unknown, 0, cnc_clear_xfer(CNC_BUFFER_CLEAR_DATA), STATE_IDLE);
   v = cnc_engine_after(v.unknown, 0, CNC_XFER_CHANGES_RING, STATE_IDLE);
   CHECK(cnc_run_gate_errno(v.unknown, 0, false) == 0);
-  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, v.unknown) == 0);
+  CHECK(cnc_run_commit_errno(false, false, STATE_IDLE, v.unknown, false) == 0);
   /* A publish that times out mid-feed halts the run; the block written
    * again lands, and the run is refused. */
   v = cnc_engine_after(v.unknown, -ETIMEDOUT, CNC_XFER_CHANGES_RING, STATE_RUNNING);
@@ -445,6 +478,7 @@ int main(void)
   test_one_run_start_at_a_time();
   test_a_stop_refuses_the_start_in_flight();
   test_a_fault_pending_or_on_its_line_refuses_the_commit();
+  test_reboot_stop();
   test_failed_transfers_refuse_the_run_until_a_clear();
 
   if (failures) {

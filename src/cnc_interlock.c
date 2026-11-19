@@ -126,18 +126,18 @@ void cnc_interlock_check(struct cnc_interlock *il, struct cnc_interlock_dev *dev
   cnc_interlock_apply(il);
 }
 
-bool cnc_interlock_is_switch_device(const char *node_name, bool gpio_keys)
+bool cnc_interlock_is_switch_device(const void *parent_node, const void *switch_node)
 {
-  return node_name != NULL && gpio_keys && strcmp(node_name, CNC_INTERLOCK_SWITCH_NODE) == 0;
+  return parent_node != NULL && parent_node == switch_node;
 }
 
 
 #ifdef __KERNEL__
 /* ------------------------------------------------------------------------
  * Kernel glue: an input handler bound to the machine's gpio-keys switch
- * device (the device tree node CNC_INTERLOCK_SWITCH_NODE) when it exposes
- * the interlock switch code. This leaves the GPIO owned by gpio-keys -
- * userspace keeps its EV_SW view - and needs no device-tree change.
+ * device (the node the cnc node's CNC_INTERLOCK_SWITCHES_PROP names) when
+ * it exposes the interlock switch code. This leaves the GPIO owned by
+ * gpio-keys - userspace keeps its EV_SW view.
  * ---------------------------------------------------------------------- */
 
 struct cnc_interlock_handle {
@@ -161,14 +161,14 @@ static void cnc_interlock_input_event(struct input_handle *handle,
 
 
 /* Only the machine's own switch device: a device whose parent is the
- * gpio-keys node the device tree names. A device another driver or a
+ * gpio-keys node the cnc node names. A device another driver or a
  * userspace input device creates has no such parent, whatever switch
- * codes it reports. */
+ * codes it reports, and neither has a second node with the same name. */
 static bool cnc_interlock_input_match(struct input_handler *handler, struct input_dev *dev)
 {
+  struct cnc_interlock *il = container_of(handler, struct cnc_interlock, handler);
   struct device_node *np = dev->dev.parent ? dev->dev.parent->of_node : NULL;
-  return cnc_interlock_is_switch_device(np ? np->name : NULL,
-                                        np && of_device_is_compatible(np, "gpio-keys"));
+  return cnc_interlock_is_switch_device(np, il->switches);
 }
 
 
@@ -277,9 +277,10 @@ static const struct input_device_id cnc_interlock_ids[] = {
 };
 
 
-int cnc_interlock_register(struct cnc_interlock *il, const char *name)
+int cnc_interlock_register(struct cnc_interlock *il, const char *name, struct device_node *switches)
 {
   int ret;
+  il->switches = switches;
   il->handler.event = cnc_interlock_input_event;
   il->handler.match = cnc_interlock_input_match;
   il->handler.connect = cnc_interlock_input_connect;
@@ -288,6 +289,8 @@ int cnc_interlock_register(struct cnc_interlock *il, const char *name)
   il->handler.id_table = cnc_interlock_ids;
   ret = input_register_handler(&il->handler);
   if (ret) {
+    of_node_put(il->switches);
+    il->switches = NULL;
     return ret;
   }
   hrtimer_init(&il->poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
@@ -302,5 +305,7 @@ void cnc_interlock_unregister(struct cnc_interlock *il)
   hrtimer_cancel(&il->poll_timer);
   /* Disconnects every handle, which detaches and re-blocks the line. */
   input_unregister_handler(&il->handler);
+  of_node_put(il->switches);
+  il->switches = NULL;
 }
 #endif /* __KERNEL__ */

@@ -101,12 +101,14 @@ static void pic_bus_op_unlock(void *ctx)
 }
 
 static int pic_bus_op_restore(void *ctx);
+static int pic_bus_op_zero(void *ctx);
 
 static const struct pic_bus_ops pic_bus_ops = {
   .lock = pic_bus_op_lock,
   .unlock = pic_bus_op_unlock,
   .xfer = pic_spi_xfer,
   .restore = pic_bus_op_restore,
+  .pre_close = pic_bus_op_zero,
 };
 
 /* One transfer, under the lock, by the bus's rules (pic_bus_transfer):
@@ -303,6 +305,17 @@ static int pic_restore_locked(struct pic *self, struct spi_device *spi)
 static int pic_bus_op_restore(void *ctx)
 {
   return pic_restore_locked(spi_get_drvdata(ctx), ctx);
+}
+
+/* The bus's pre-close (pic_bus_close), under the lock while the bus is
+ * still open: every output written zero (the stepper current DACs, the lid
+ * lamp, the button LEDs), read back. */
+static int pic_bus_op_zero(void *ctx)
+{
+  static const pic_value zeros[PIC_NUM_OUTPUT_REGISTERS] = {0};
+
+  return pic_write_range_locked(spi_get_drvdata(ctx), ctx, PIC_FIRST_OUTPUT_REGISTER,
+                                PIC_NUM_OUTPUT_REGISTERS, zeros);
 }
 
 
@@ -520,11 +533,20 @@ static void pic_close_op_stop_sampler(void *ctx)
   pic_sampler_stop(ctx);
 }
 
+/* The outputs written zero and the bus closed, in one hold of the lock
+ * (pic_bus_close with pic_bus_op_zero). The stepper driver's reboot
+ * notifier has stopped the engine before any shutdown hook runs, so the
+ * current DACs go to zero with nothing stepping, whichever driver shuts
+ * down first. A zero that does not take is logged; the bus is closed
+ * either way. */
 static void pic_close_op_close_bus(void *ctx)
 {
   struct pic *self = spi_get_drvdata(ctx);
+  int ret = pic_bus_close(&self->bus, &pic_bus_ops, ctx);
 
-  pic_bus_close(&self->bus, &pic_bus_ops, ctx);
+  if (ret < 0) {
+    dev_err(&((struct spi_device *)ctx)->dev, "shutdown: the outputs did not take zero: %d", ret);
+  }
 }
 
 static void pic_close_op_flush_leds(void *ctx)
@@ -545,11 +567,12 @@ static const struct pic_close_ops pic_close_ops = {
 
 /**
  * Halt, power-off and reboot (an orderly reboot and reboot -f alike; an
- * emergency restart runs no shutdown): the sampler stops and the bus
- * closes, so the reset that follows cannot cut a PIC transfer
- * (pic_close). The PIC keeps its power across a warm reboot, and one cut
- * part way through a transaction stays out of step with the SoC. The
- * device stays bound; its outputs keep their values.
+ * emergency restart runs no shutdown): the sampler stops, the outputs go
+ * to zero and the bus closes, so the reset that follows cannot cut a PIC
+ * transfer (pic_close). The PIC keeps its power across a warm reboot, and
+ * one cut part way through a transaction stays out of step with the SoC;
+ * it keeps its outputs too, so the lid lamp and the button LEDs are dark
+ * from here to the next probe. The device stays bound.
  */
 void pic_shutdown(struct spi_device *spi)
 {

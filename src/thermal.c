@@ -28,6 +28,8 @@
 #include "io.h"
 #include "uapi/glowforge.h"
 #include <linux/interrupt.h>
+#include <linux/kdebug.h>
+#include <linux/panic_notifier.h>
 
 /* The heater's PWM period and duty scale are heater_lease.h's. */
 static const ktime_t ktime_zero = {0};
@@ -44,14 +46,7 @@ extern unsigned int heater_lease_ms;
 
 #pragma mark - GPIO/PWM definitions
 
-static const struct pin_config thermal_pin_configs[THERMAL_NUM_GPIO_PINS] = {
-  [PIN_WATER_PUMP]      = {"water-pump-gpio",      GPIOF_OUT_INIT_HIGH}, /* pump should be on at start */
-  [PIN_WATER_HEATER]    = {"water-heater-gpio",    GPIOF_OUT_INIT_LOW},
-  [PIN_TEC]             = {"tec-gpio",             GPIOF_OUT_INIT_LOW},
-  [PIN_INTAKE1_TACH]    = {"intake1-tach-gpio",    GPIOF_IN},
-  [PIN_INTAKE2_TACH]    = {"intake2-tach-gpio",    GPIOF_IN},
-  [PIN_EXHAUST_TACH]    = {"exhaust-tach-gpio",    GPIOF_IN},
-};
+/* The pins and the safe state's pin changes are thermal_pins.c's. */
 
 static const struct pwm_channel_config thermal_pwm_configs[THERMAL_NUM_PWM_CHANNELS] = {
   [PWM_INTAKE]     = {"intake-pwm",     HZ_TO_PERIOD_NS(25000)},
@@ -64,23 +59,23 @@ static const pin_id tach_pin_ids[THERMAL_NUM_TACH_SIGNALS] = {
   [TACH_EXHAUST]    = PIN_EXHAUST_TACH,
 };
 
-/**
- * Pin changes for the safe state: heat sources de-energized.
- */
-DEFINE_PIN_CHANGE_SET(thermal_safe_pin_changes,
-  {PIN_WATER_HEATER, 0},
-  {PIN_TEC, 0},
-);
-
-
-
 #pragma mark - Deadman switch handler
 
-/* The driver's steps of the safe state and of its teardown, in the orders
- * thermal_safe.h holds; ctx is the driver data. */
-static void thermal_op_zero_heater(void *ctx)
+/* The driver's steps of the heat sources' writes, the timer's edge, the
+ * safe state and the teardown, in the orders thermal_safe.h holds; ctx is
+ * the driver data. The heater's lock is taken from the timer's hard IRQ
+ * too, so it saves and restores the interrupt state, in the driver data:
+ * only its holder writes and reads the flags. */
+static void thermal_op_lock(void *ctx)
 {
-  thermal_set_heater_duty_fraction(ctx, 0);
+  struct thermal *self = ctx;
+  spin_lock_irqsave(&self->heater_lock, self->heater_lock_flags);
+}
+
+static void thermal_op_unlock(void *ctx)
+{
+  struct thermal *self = ctx;
+  spin_unlock_irqrestore(&self->heater_lock, self->heater_lock_flags);
 }
 
 static void thermal_op_pins_low(void *ctx)
@@ -96,10 +91,19 @@ static void thermal_op_stop_timer(void *ctx)
   hrtimer_cancel(&self->heater_pwm_timer);
 }
 
+/* A value write to an output the module requested: no direction change,
+ * no lock beyond the GPIO chip's own, nothing that sleeps (the panic path
+ * takes it). */
 static void thermal_op_heater_pin_low(void *ctx)
 {
   struct thermal *self = ctx;
   gpio_set_value(self->gpios[PIN_WATER_HEATER], 0);
+}
+
+static void thermal_op_tec_pin(void *ctx, int level)
+{
+  struct thermal *self = ctx;
+  gpio_set_value(self->gpios[PIN_TEC], level);
 }
 
 static void thermal_op_remove_attrs(void *ctx)
@@ -115,6 +119,13 @@ static void thermal_op_unregister_dms(void *ctx)
   dms_notifier_chain_unregister(&dms_notifier_list, &self->dms_notifier);
 }
 
+static void thermal_op_unregister_crash(void *ctx)
+{
+  struct thermal *self = ctx;
+  atomic_notifier_chain_unregister(&panic_notifier_list, &self->panic_notifier);
+  unregister_die_notifier(&self->die_notifier);
+}
+
 static void thermal_op_cancel_lapse_work(void *ctx)
 {
   struct thermal *self = ctx;
@@ -122,19 +133,22 @@ static void thermal_op_cancel_lapse_work(void *ctx)
 }
 
 static const struct thermal_safe_ops thermal_safe_ops = {
-  .zero_heater = thermal_op_zero_heater,
+  .lock = thermal_op_lock,
+  .unlock = thermal_op_unlock,
   .pins_low = thermal_op_pins_low,
   .stop_timer = thermal_op_stop_timer,
   .heater_pin_low = thermal_op_heater_pin_low,
+  .tec_pin = thermal_op_tec_pin,
   .remove_attrs = thermal_op_remove_attrs,
   .unregister_dms = thermal_op_unregister_dms,
+  .unregister_crash = thermal_op_unregister_crash,
   .cancel_lapse_work = thermal_op_cancel_lapse_work,
 };
 
 
 /**
- * Puts the loop in its safe state: heater and TEC de-energized, the duty
- * first (thermal_safe.h).
+ * Puts the loop in its safe state: heater and TEC de-energized, their
+ * leased levels first (thermal_safe.h).
  *
  * Deliberately not touched: the coolant pump and the exhaust/intake PWMs.
  * The control daemon's cooling engine owns those channels, coolant
@@ -145,7 +159,7 @@ static const struct thermal_safe_ops thermal_safe_ops = {
  */
 static void thermal_make_safe(struct thermal *self)
 {
-  thermal_safe_state(&thermal_safe_ops, self);
+  thermal_safe_state(&thermal_safe_ops, self, &self->leases);
 }
 
 
@@ -154,6 +168,35 @@ static int thermal_dms_handler(struct notifier_block *nb, unsigned long action, 
   struct thermal *self = container_of(nb, struct thermal, dms_notifier);
   thermal_make_safe(self);
   return 0;
+}
+
+
+/* A panic: the heater's and the TEC's pins low (thermal_safe_panic).
+ * Interrupts stay off from the panic to its reset (panic=10), so the
+ * heater's timer takes no edge in that time and its lease cannot end the
+ * heater; without this the pins keep their last levels until the reset. */
+static int thermal_panic_handler(struct notifier_block *nb, unsigned long action, void *data)
+{
+  thermal_safe_panic(&thermal_safe_ops, container_of(nb, struct thermal, panic_notifier));
+  return NOTIFY_DONE;
+}
+
+/* An oops, which panics on this kernel (PANIC_ON_OOPS) only once it is
+ * printed, with interrupts off, for a few tenths of a second and up to
+ * well over a second: the die chain's DIE_OOPS call comes after the oops
+ * header and before the rest (the stepper driver's handler says how
+ * long), so the heater's and the TEC's pins go low there, after the
+ * stepper driver's. Taking it twice (the oops, then its panic) repeats the
+ * same writes. With the panic turned off at run time the kernel goes on:
+ * the heater's timer takes its next edge and the heater follows its leased
+ * duty again; the TEC's pin is written only by a TEC write and its lease's
+ * end, so the TEC stays off until its next write. */
+static int thermal_die_handler(struct notifier_block *nb, unsigned long action, void *data)
+{
+  if (action == DIE_OOPS) {
+    thermal_safe_panic(&thermal_safe_ops, container_of(nb, struct thermal, die_notifier));
+  }
+  return NOTIFY_DONE;
 }
 
 
@@ -195,6 +238,27 @@ static inline u64 get_tach_value_ns(struct tach_channel *tach)
     return ret ? ret : count; } \
   static DEVICE_ATTR(name, S_IRUSR|S_IWUSR, name##_show, name##_store)
 
+/* The TEC: a write of 1 holds for the lease (heater_lease.h), as a heater
+ * duty does, and the writer writes it again within the lease to keep the
+ * TEC on; 0 needs no lease. The pin follows at once (thermal_tec_store).
+ * Once the shutdown has begun a write of 1 fails with -ESHUTDOWN. A read
+ * returns the pin's level. */
+static ssize_t tec_on_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  struct thermal *self = dev_get_drvdata(dev);
+  int ret;
+  if (count < 1 || (*buf != '0' && *buf != '1')) { return -EINVAL; }
+  ret = thermal_tec_store(&thermal_safe_ops, self, &self->leases, *buf == '1', ktime_get_ns(),
+                          self->heater_lease_ms);
+  return ret ? ret : count;
+}
+
+static ssize_t tec_on_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+  struct thermal *self = dev_get_drvdata(dev);
+  return scnprintf(buf, PAGE_SIZE, "%d\n", (gpio_get_value(self->gpios[PIN_TEC]) != 0));
+}
+
 #define DEFINE_GPIO_ATTR(name, pin) \
   static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
     struct thermal *self = dev_get_drvdata(dev); char ch; \
@@ -221,7 +285,7 @@ static inline u64 get_tach_value_ns(struct tach_channel *tach)
 
 static ssize_t heater_pwm_show(struct device *dev, struct device_attribute *attr, char *buf) {
   struct thermal *self = dev_get_drvdata(dev);
-  return scnprintf(buf, PAGE_SIZE, "%hu\n", self->heater_duty_fraction);
+  return scnprintf(buf, PAGE_SIZE, "%hu\n", self->leases.heater_duty);
 }
 
 /* A write above zero holds for the lease; the writer writes it again
@@ -242,7 +306,18 @@ static ssize_t heater_lapses_show(struct device *dev, struct device_attribute *a
   unsigned long flags;
   u32 lapses;
   spin_lock_irqsave(&self->heater_lock, flags);
-  lapses = self->heater_lapses;
+  lapses = self->leases.heater_lapses;
+  spin_unlock_irqrestore(&self->heater_lock, flags);
+  return scnprintf(buf, PAGE_SIZE, "%u\n", lapses);
+}
+
+/* Leases that ran out with the TEC on since the module loaded. */
+static ssize_t tec_lapses_show(struct device *dev, struct device_attribute *attr, char *buf) {
+  struct thermal *self = dev_get_drvdata(dev);
+  unsigned long flags;
+  u32 lapses;
+  spin_lock_irqsave(&self->heater_lock, flags);
+  lapses = self->leases.tec_lapses;
   spin_unlock_irqrestore(&self->heater_lock, flags);
   return scnprintf(buf, PAGE_SIZE, "%u\n", lapses);
 }
@@ -252,7 +327,8 @@ DEFINE_PWM_ATTR(ATTR_EXHAUST_PWM,    PWM_EXHAUST);
 static DEVICE_ATTR(heater_pwm, S_IRUSR|S_IWUSR, heater_pwm_show, heater_pwm_store);
 static DEVICE_ATTR(heater_lapses, S_IRUSR, heater_lapses_show, NULL);
 DEFINE_GPIO_ATTR(ATTR_WATER_PUMP_ON, PIN_WATER_PUMP);
-DEFINE_GPIO_ATTR(ATTR_TEC_ON,        PIN_TEC);
+static DEVICE_ATTR(tec_on, S_IRUSR|S_IWUSR, tec_on_show, tec_on_store);
+static DEVICE_ATTR(tec_lapses, S_IRUSR, tec_lapses_show, NULL);
 DEFINE_TACH_ATTR(ATTR_INTAKE1_TACH,  TACH_INTAKE1);
 DEFINE_TACH_ATTR(ATTR_INTAKE2_TACH,  TACH_INTAKE2);
 DEFINE_TACH_ATTR(ATTR_EXHAUST_TACH,  TACH_EXHAUST);
@@ -264,6 +340,7 @@ static struct attribute *thermal_attrs[] = {
   DEV_ATTR_PTR(ATTR_HEATER_LAPSES),
   DEV_ATTR_PTR(ATTR_WATER_PUMP_ON),
   DEV_ATTR_PTR(ATTR_TEC_ON),
+  DEV_ATTR_PTR(ATTR_TEC_LAPSES),
   DEV_ATTR_PTR(ATTR_INTAKE1_TACH),
   DEV_ATTR_PTR(ATTR_INTAKE2_TACH),
   DEV_ATTR_PTR(ATTR_EXHAUST_TACH),
@@ -367,37 +444,45 @@ static int thermal_init_tachs(struct thermal *self)
 
 #pragma mark - Heater PWM
 
-/* Names a lapsed lease, out of the timer's hard IRQ. */
+/* Names a lapsed lease, the heater's or the TEC's, out of the timer's
+ * hard IRQ. */
 static void heater_lapse_work_fn(struct work_struct *work)
 {
   struct thermal *self = container_of(work, struct thermal, heater_lapse_work);
   unsigned long flags;
-  u32 lapses;
+  u32 lapses, tec_lapses;
   spin_lock_irqsave(&self->heater_lock, flags);
-  lapses = self->heater_lapses;
+  lapses = self->leases.heater_lapses;
+  tec_lapses = self->leases.tec_lapses;
   spin_unlock_irqrestore(&self->heater_lock, flags);
-  dev_warn(self->dev, "heater: no write within its %u ms lease; heater off (lapse %u)",
-           self->heater_lease_ms, lapses);
+  if (lapses != self->heater_lapses_said) {
+    self->heater_lapses_said = lapses;
+    dev_warn(self->dev, "heater: no write within its %u ms lease; heater off (lapse %u)",
+             self->heater_lease_ms, lapses);
+  }
+  if (tec_lapses != self->tec_lapses_said) {
+    self->tec_lapses_said = tec_lapses;
+    dev_warn(self->dev, "TEC: no write within its %u ms lease; TEC off (lapse %u)",
+             self->heater_lease_ms, tec_lapses);
+  }
 }
 
 
-/* Called from hard interrupt context. Every edge looks at the lease first
- * (heater_pwm_edge), so a heater nobody writes again goes off within one
- * PWM period of its end. */
+/* Called from hard interrupt context. Every edge looks at the heater's
+ * lease first, so a heater nobody writes again goes off within one PWM
+ * period of its end, and at the TEC's, so a TEC nobody writes again goes
+ * off within one period of its end too (thermal_lease_edge). */
 static enum hrtimer_restart heater_pwm_timer_cb(struct hrtimer *timer)
 {
   struct thermal *self = container_of(timer, struct thermal, heater_pwm_timer);
   int gpio = self->gpios[PIN_WATER_HEATER];
   int level_now = gpio_get_value(gpio);
   int new_gpio_level;
-  s64 next_ns;
-  bool lapsed;
+  long long next_ns;
+  s64 now_ns = ktime_get_ns();
 
-  spin_lock(&self->heater_lock);
-  lapsed = heater_pwm_edge(&self->heater_duty_fraction, self->heater_until_ns, ktime_get_ns(),
-                           &self->heater_lapses, level_now, &new_gpio_level, &next_ns);
-  spin_unlock(&self->heater_lock);
-  if (lapsed) {
+  if (thermal_lease_edge(&thermal_safe_ops, self, &self->leases, now_ns, level_now,
+                         &new_gpio_level, &next_ns)) {
     schedule_work(&self->heater_lapse_work);
   }
   gpio_set_value(gpio, new_gpio_level);
@@ -412,13 +497,8 @@ static enum hrtimer_restart heater_pwm_timer_cb(struct hrtimer *timer)
  * changes nothing (heater_lease_store). */
 static int thermal_set_heater_duty_fraction(struct thermal *self, unsigned long duty_fraction)
 {
-  unsigned long flags;
-  int ret;
-  spin_lock_irqsave(&self->heater_lock, flags);
-  ret = heater_lease_store(&self->heater_duty_fraction, &self->heater_until_ns,
-                           duty_fraction, ktime_get_ns(), self->heater_lease_ms);
-  spin_unlock_irqrestore(&self->heater_lock, flags);
-  return ret;
+  return thermal_heater_store(&thermal_safe_ops, self, &self->leases, duty_fraction,
+                              ktime_get_ns(), self->heater_lease_ms);
 }
 
 
@@ -489,6 +569,15 @@ int thermal_probe(struct platform_device *pdev)
   self->dms_notifier.notifier_call = thermal_dms_handler;
   dms_notifier_chain_register(&dms_notifier_list, &self->dms_notifier);
 
+  /* And the panic and oops ones, below the stepper driver's (priority 0):
+   * FIRE and the engine are parked first, then the heat sources. */
+  self->panic_notifier.notifier_call = thermal_panic_handler;
+  self->panic_notifier.priority = -1;
+  atomic_notifier_chain_register(&panic_notifier_list, &self->panic_notifier);
+  self->die_notifier.notifier_call = thermal_die_handler;
+  self->die_notifier.priority = -1;
+  register_die_notifier(&self->die_notifier);
+
   /* Set heater off, call timer immediately */
   thermal_set_heater_duty_fraction(self, 0);
   hrtimer_start(&self->heater_pwm_timer, ktime_zero, HRTIMER_MODE_REL);
@@ -517,7 +606,7 @@ void thermal_remove(struct platform_device *pdev)
   /* The attributes go first, so no write can turn the heater on again
    * between the safe state and the timer's end; the pin is driven low once
    * the timer has stopped, whatever its last edge was (thermal_safe.h). */
-  thermal_safe_remove(&thermal_safe_ops, self);
+  thermal_safe_remove(&thermal_safe_ops, self, &self->leases);
   io_release_pwms(self->pwms, THERMAL_NUM_PWM_CHANNELS);
   thermal_teardown_tachs(self);
   io_release_gpios(self->gpios, THERMAL_NUM_GPIO_PINS);
@@ -527,19 +616,21 @@ void thermal_remove(struct platform_device *pdev)
 
 
 /**
- * Halt, power-off and reboot: the heater and the TEC go off. The heater's
- * lease lives in its timer, and timers stop with the system, so the pin
+ * Halt, power-off and reboot: the heater and the TEC go off. The leases
+ * live in the heater's timer, and timers stop with the system, so a pin
  * would otherwise keep its last level; with the timer stopped here the
- * heater stays off. The same safe state as thermal_remove(), in the same
- * order; the device stays bound, so the attributes, the dead man's switch
- * notifier and the pins are left as they are. The pump and the fans are
- * not touched (thermal_safe.h).
+ * heater stays off. The device stays bound, so its attributes stay, and
+ * after a forced reboot or halt the cooling engine may still be writing
+ * the TEC: the shutdown marks the leases stopped first, so a TEC write of
+ * 1 after it is refused, then takes the safe state and stops the heater
+ * (thermal_safe.h). The notifiers and the pins are left as they are. The
+ * pump and the fans are not touched.
  */
 void thermal_shutdown(struct platform_device *pdev)
 {
   struct thermal *self = platform_get_drvdata(pdev);
-  if (!thermal_enabled) { return; }
+  if (!thermal_enabled || !self) { return; }
   dev_info(&pdev->dev, "%s: started", __func__);
-  thermal_safe_shutdown(&thermal_safe_ops, self);
+  thermal_safe_shutdown(&thermal_safe_ops, self, &self->leases);
   dev_info(&pdev->dev, "%s: done", __func__);
 }

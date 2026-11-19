@@ -10,8 +10,15 @@
  * starts a new lease, a zero does not, a value over full scale is refused
  * and changes nothing), and the PWM timer's edge, which looks at the lease
  * first (a lapsed heater goes to zero and is counted once) and drives the
- * pin from the duty that look leaves. And the orders of the thermal
- * driver's safe state, remove and shutdown (src/thermal_safe.h).
+ * pin from the duty that look leaves, a lapse on a rising edge included.
+ * The driver's sequences (src/thermal_safe.h), over its recorded steps:
+ * the TEC under the same lease (a write's lease before its pin, in one
+ * hold of the lock; on holds to the lease's end and no further, where the
+ * timer's edge drives the pin low and counts the lapse once; a writer that
+ * writes again carries it on; off needs no lease; a write of 1 refused
+ * once the shutdown has begun), the heater's write and edge in the same
+ * sequences, and the orders of the safe state, remove, shutdown and
+ * panic.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -152,6 +159,16 @@ static void test_pwm_edge(void)
   CHECK(first_after >= end && first_after < end + HEATER_PWM_PERIOD_NS);
   CHECK(!high_after && h.duty == 0 && h.lapses == 1);
 
+  /* The lapse on a rising edge: the pin is low, and the edge at the
+   * lease's end would raise it for the duty's part. The look at the lease
+   * comes first, so the edge drives the pin from the duty it leaves, and
+   * the pin stays low. */
+  h.duty = 0;
+  h.lapses = 0;
+  heater_lease_write(&h.duty, &h.until_ns, 2162, t0_ns, HEATER_LEASE_MS_DEFAULT);
+  CHECK(heater_pwm_edge(&h.duty, h.until_ns, h.until_ns, &h.lapses, 0, &next_level, &next) == 1);
+  CHECK(next_level == 0 && next == HEATER_PWM_PERIOD_NS && h.duty == 0 && h.lapses == 1);
+
   /* No part of a period is longer than the period. */
   for (f = 0; f <= HEATER_DUTY_MAX; f++) {
     if (heater_pwm_interval_ns(f) > longest) {
@@ -175,11 +192,16 @@ static void test_store(void)
   CHECK(h.duty == HEATER_DUTY_MAX);
 }
 
-/* The thermal driver's steps, recorded in the order taken. The heater's
- * duty goes to zero through the same write the driver's step makes. */
-static char steps[16];
+/* The driver's lease sequences (src/thermal_safe.h), with its steps
+ * recorded: the heater's lock ('(' taken, ')' released) and the TEC's pin
+ * ('1' or '0', the level driven), and for the pin whether the lock was
+ * held and what the TEC's lease held at that moment. */
+static char steps[32];
 static int nsteps;
-static struct heater safe_heater;
+static struct thermal_leases L;
+static int locked, pin_locked, pins, pin_level;
+static unsigned short tec_at_pin;
+static long long until_at_pin;
 
 static void step(char c)
 {
@@ -195,53 +217,203 @@ static void steps_reset(void)
   steps[0] = '\0';
 }
 
-static void op_zero_heater(void *ctx)
+/* A shutdown that lands while a write waits for the lock: the lock is
+ * taken with the leases already stopped. */
+static int stop_at_lock;
+static void r_lock(void *ctx) { (void)ctx; locked = 1; L.stopped |= stop_at_lock; step('('); }
+static void r_unlock(void *ctx) { (void)ctx; locked = 0; step(')'); }
+static void r_tec_pin(void *ctx, int level)
 {
   (void)ctx;
-  heater_lease_store(&safe_heater.duty, &safe_heater.until_ns, 0, t0_ns + 1000 * MS,
-                     HEATER_LEASE_MS_DEFAULT);
-  step('Z');
+  pins++;
+  pin_level = level;
+  pin_locked = locked;
+  tec_at_pin = L.tec_on;
+  until_at_pin = L.tec_until_ns;
+  step(level ? '1' : '0');
 }
 
-static void op_pins_low(void *ctx) { (void)ctx; step('P'); }
-static void op_stop_timer(void *ctx) { (void)ctx; step('T'); }
-static void op_heater_pin_low(void *ctx) { (void)ctx; step('L'); }
-static void op_remove_attrs(void *ctx) { (void)ctx; step('A'); }
-static void op_unregister_dms(void *ctx) { (void)ctx; step('D'); }
-static void op_cancel_lapse_work(void *ctx) { (void)ctx; step('W'); }
-
-static const struct thermal_safe_ops safe_ops = {
-  .zero_heater = op_zero_heater,
-  .pins_low = op_pins_low,
-  .stop_timer = op_stop_timer,
-  .heater_pin_low = op_heater_pin_low,
-  .remove_attrs = op_remove_attrs,
-  .unregister_dms = op_unregister_dms,
-  .cancel_lapse_work = op_cancel_lapse_work,
+static const struct thermal_safe_ops lease_ops = {
+  .lock = r_lock,
+  .unlock = r_unlock,
+  .tec_pin = r_tec_pin,
 };
 
-/* The safe state (the dead man's switch) zeroes the heater's duty first,
- * so the running timer holds the pin low, then takes the heater and TEC
- * pins low; the zero is a write, not a lapse, and moves no lease. Remove
- * takes the attributes away first, so no write follows, and stops the
- * timer before it drives the pin low. Shutdown is the safe state and the
- * heater stopped; the device stays bound. */
+/* The heater's timer, an edge every 10 ms from @from to @to with the
+ * heater's pin low. Returns how many edges ended a lease. */
+static int run_edges(long long from, long long to)
+{
+  long long now, next_ns;
+  int ended = 0, level;
+  for (now = from; now <= to; now += 10 * MS) {
+    ended += thermal_lease_edge(&lease_ops, NULL, &L, now, 0, &level, &next_ns);
+  }
+  return ended;
+}
+
+/* The TEC: a write of 1 writes its lease and then drives the pin high, in
+ * one hold of the heater's lock; it holds to the lease's end, and the
+ * timer's edge at the end drives the pin low under the lock and counts the
+ * lapse, once; a writer that writes 1 again every second keeps it on; a
+ * write of 0 drives the pin low at once with no lease and no lapse; once
+ * the shutdown has begun, a write of 1 is refused and changes nothing,
+ * and 0 is taken. The heater through the same sequences: its write under
+ * the lock, and its look and next level on the same edge, which ends a
+ * lapsed heater and drives no TEC pin. */
+static void test_lease_sequences(void)
+{
+  long long end, now, next_ns;
+  int i, lapsed = 0, level;
+
+  memset(&L, 0, sizeof(L));
+  pins = 0;
+  /* Off needs nothing: a TEC never written never lapses, and its pin is
+   * never driven. */
+  CHECK(run_edges(t0_ns, t0_ns + 10000 * MS) == 0);
+  CHECK(pins == 0 && L.tec_lapses == 0);
+
+  steps_reset();
+  CHECK(thermal_tec_store(&lease_ops, NULL, &L, 1, t0_ns, HEATER_LEASE_MS_DEFAULT) == 0);
+  end = t0_ns + 5000 * MS;
+  CHECK(strcmp(steps, "(1)") == 0 && pin_locked);
+  CHECK(tec_at_pin == 1 && until_at_pin == end);
+  CHECK(L.tec_on == 1 && L.tec_until_ns == end);
+
+  pins = 0;
+  CHECK(run_edges(t0_ns, end - 10 * MS) == 0);
+  CHECK(pins == 0 && L.tec_lapses == 0);
+  steps_reset();
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, 0, &level, &next_ns) == 1);
+  CHECK(strcmp(steps, "(0)") == 0 && pin_locked && L.tec_on == 0 && L.tec_lapses == 1);
+  pins = 0;
+  CHECK(run_edges(end, end + 10000 * MS) == 0);
+  CHECK(pins == 0 && L.tec_lapses == 1);
+
+  now = t0_ns;
+  thermal_tec_store(&lease_ops, NULL, &L, 1, now, HEATER_LEASE_MS_DEFAULT);
+  for (i = 0; i < 600; i++) {
+    lapsed += run_edges(now, now + 1000 * MS - 10 * MS);
+    now += 1000 * MS;
+    thermal_tec_store(&lease_ops, NULL, &L, 1, now, HEATER_LEASE_MS_DEFAULT);
+  }
+  CHECK(!lapsed && L.tec_on == 1 && pin_level == 1 && L.tec_lapses == 1);
+
+  steps_reset();
+  CHECK(thermal_tec_store(&lease_ops, NULL, &L, 0, now + 500 * MS, HEATER_LEASE_MS_DEFAULT) == 0);
+  CHECK(strcmp(steps, "(0)") == 0 && L.tec_on == 0 && L.tec_until_ns == now + 5000 * MS);
+  CHECK(run_edges(now + 500 * MS, now + 10000 * MS) == 0);
+  CHECK(L.tec_lapses == 1);
+
+  L.stopped = 1;
+  steps_reset();
+  CHECK(thermal_tec_store(&lease_ops, NULL, &L, 1, now + 600 * MS, HEATER_LEASE_MS_DEFAULT) == -ESHUTDOWN);
+  CHECK(strcmp(steps, "()") == 0 && L.tec_on == 0 && L.tec_until_ns == now + 5000 * MS);
+  steps_reset();
+  CHECK(thermal_tec_store(&lease_ops, NULL, &L, 0, now + 700 * MS, HEATER_LEASE_MS_DEFAULT) == 0);
+  CHECK(strcmp(steps, "(0)") == 0 && L.tec_on == 0);
+  CHECK(tec_store_level(0, 1) == 1 && tec_store_level(0, 0) == 0);
+  CHECK(tec_store_level(1, 0) == 0 && tec_store_level(1, 1) == -ESHUTDOWN);
+  /* The stop read under the lock: a shutdown that lands while the write
+   * waits for it refuses the write. */
+  memset(&L, 0, sizeof(L));
+  stop_at_lock = 1;
+  steps_reset();
+  CHECK(thermal_tec_store(&lease_ops, NULL, &L, 1, t0_ns, HEATER_LEASE_MS_DEFAULT) == -ESHUTDOWN);
+  CHECK(strcmp(steps, "()") == 0 && L.tec_on == 0);
+  stop_at_lock = 0;
+
+  memset(&L, 0, sizeof(L));
+  steps_reset();
+  CHECK(thermal_heater_store(&lease_ops, NULL, &L, HEATER_DUTY_MAX, t0_ns, HEATER_LEASE_MS_DEFAULT) == 0);
+  CHECK(thermal_heater_store(&lease_ops, NULL, &L, 70000, t0_ns + MS, HEATER_LEASE_MS_DEFAULT) == -1);
+  CHECK(strcmp(steps, "()()") == 0 && L.heater_duty == HEATER_DUTY_MAX && L.heater_until_ns == end);
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end - 10 * MS, 0, &level, &next_ns) == 0);
+  CHECK(level == 1 && next_ns == HEATER_PWM_PERIOD_NS);
+  pins = 0;
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, 1, &level, &next_ns) == 1);
+  CHECK(level == 0 && L.heater_duty == 0 && L.heater_lapses == 1 && pins == 0);
+}
+
+/* The thermal driver's teardown steps, recorded in the order taken. A hold
+ * of the heater's lock is recorded at its release by what it changed: 'S'
+ * the leases marked stopped, 'Z' the heater's duty and the TEC's state
+ * both at zero where either was not, ')' anything else. */
+static struct thermal_leases at_lock;
+
+static void o_lock(void *ctx) { (void)ctx; at_lock = L; }
+static void o_unlock(void *ctx)
+{
+  (void)ctx;
+  if (L.stopped && !at_lock.stopped) {
+    step('S');
+  } else if ((at_lock.heater_duty || at_lock.tec_on) && !L.heater_duty && !L.tec_on) {
+    step('Z');
+  } else {
+    step(')');
+  }
+}
+static void o_pins_low(void *ctx) { (void)ctx; step('P'); }
+static void o_stop_timer(void *ctx) { (void)ctx; step('T'); }
+static void o_heater_pin_low(void *ctx) { (void)ctx; step('L'); }
+static void o_tec_pin(void *ctx, int level) { (void)ctx; step(level ? 'c' : 'C'); }
+static void o_remove_attrs(void *ctx) { (void)ctx; step('A'); }
+static void o_unregister_dms(void *ctx) { (void)ctx; step('D'); }
+static void o_unregister_crash(void *ctx) { (void)ctx; step('N'); }
+static void o_cancel_lapse_work(void *ctx) { (void)ctx; step('W'); }
+
+static const struct thermal_safe_ops safe_ops = {
+  .lock = o_lock,
+  .unlock = o_unlock,
+  .pins_low = o_pins_low,
+  .stop_timer = o_stop_timer,
+  .heater_pin_low = o_heater_pin_low,
+  .tec_pin = o_tec_pin,
+  .remove_attrs = o_remove_attrs,
+  .unregister_dms = o_unregister_dms,
+  .unregister_crash = o_unregister_crash,
+  .cancel_lapse_work = o_cancel_lapse_work,
+};
+
+/* Both heat sources on, under their leases. */
+static void leases_on(void)
+{
+  memset(&L, 0, sizeof(L));
+  L.heater_duty = 2162;
+  L.heater_until_ns = t0_ns + 5000 * MS;
+  L.tec_on = 1;
+  L.tec_until_ns = t0_ns + 4000 * MS;
+  steps_reset();
+}
+
+/* The safe state (the dead man's switch) zeroes the heater's duty and the
+ * TEC's state in one hold of the lock, so the running timer holds the
+ * heater's pin low and finds no TEC lease to end, then takes the heater
+ * and TEC pins low; the zeros are writes, not lapses, and move no lease.
+ * Remove takes the attributes away first, so no write follows, takes the
+ * notifiers away before the pins go, and stops the timer before it drives
+ * the heater's pin low. Shutdown marks the leases stopped first, in a hold
+ * of its own, then takes the safe state and stops the heater; the device
+ * stays bound. A panic or an oops drives the two pins low and does nothing
+ * else: no lock, no timer cancel. */
 static void test_safe_orders(void)
 {
-  safe_heater.duty = 2162;
-  safe_heater.until_ns = t0_ns + 5000 * MS;
-  steps_reset();
-  thermal_safe_state(&safe_ops, NULL);
+  leases_on();
+  thermal_safe_state(&safe_ops, NULL, &L);
   CHECK(strcmp(steps, "ZP") == 0);
-  CHECK(safe_heater.duty == 0 && safe_heater.until_ns == t0_ns + 5000 * MS && safe_heater.lapses == 0);
+  CHECK(L.heater_until_ns == t0_ns + 5000 * MS && L.tec_until_ns == t0_ns + 4000 * MS);
+  CHECK(L.heater_lapses == 0 && L.tec_lapses == 0 && !L.stopped);
 
-  steps_reset();
-  thermal_safe_remove(&safe_ops, NULL);
-  CHECK(strcmp(steps, "AZPDTLW") == 0);
+  leases_on();
+  thermal_safe_remove(&safe_ops, NULL, &L);
+  CHECK(strcmp(steps, "AZPDNTLW") == 0);
 
-  steps_reset();
-  thermal_safe_shutdown(&safe_ops, NULL);
-  CHECK(strcmp(steps, "ZPTL") == 0);
+  leases_on();
+  thermal_safe_shutdown(&safe_ops, NULL, &L);
+  CHECK(strcmp(steps, "SZPTL") == 0 && L.stopped);
+
+  leases_on();
+  thermal_safe_panic(&safe_ops, NULL);
+  CHECK(strcmp(steps, "LC") == 0);
 }
 
 int main(void)
@@ -293,6 +465,7 @@ int main(void)
   test_write_and_tick();
   test_pwm_edge();
   test_store();
+  test_lease_sequences();
   test_safe_orders();
 
   if (failures) {

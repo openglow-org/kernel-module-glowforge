@@ -19,7 +19,8 @@
  *   - a check against the device's own switch state blocks a loop that
  *     opened with no event reaching the handler, and a check that finds the
  *     two apart blocks until one finds them agreeing;
- *   - only the machine's gpio-keys switch node is the switch device.
+ *   - only the node the cnc node names is the switch device, and a cnc
+ *     node that names none attaches nothing.
  *
  * Copyright 2020-2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -292,15 +293,18 @@ static void test_mismatch_counts_open_until_agreeing(void)
   CHECK(drive_level == 0);
 }
 
-/* Only the machine's gpio-keys switch node: no node, another node, or a
- * node that is not gpio-keys is not the switch device. */
+/* Only the node the cnc node names (its phandle): a parent with no node,
+ * another node (a second gpio-keys node of the same name included), and
+ * any node at all when the cnc node names none, are not the switch
+ * device. */
 static void test_switch_device_match(void)
 {
-  CHECK(cnc_interlock_is_switch_device(CNC_INTERLOCK_SWITCH_NODE, true));
-  CHECK(!cnc_interlock_is_switch_device(NULL, true));
-  CHECK(!cnc_interlock_is_switch_device(NULL, false));
-  CHECK(!cnc_interlock_is_switch_device("buttons", true));
-  CHECK(!cnc_interlock_is_switch_device(CNC_INTERLOCK_SWITCH_NODE, false));
+  int switches = 0, other = 0;
+  CHECK(cnc_interlock_is_switch_device(&switches, &switches));
+  CHECK(!cnc_interlock_is_switch_device(NULL, &switches));
+  CHECK(!cnc_interlock_is_switch_device(&other, &switches));
+  CHECK(!cnc_interlock_is_switch_device(&switches, NULL));
+  CHECK(!cnc_interlock_is_switch_device(NULL, NULL));
 }
 
 int main(void)

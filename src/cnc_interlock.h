@@ -27,6 +27,11 @@
  * the device's event node moves the bitmap with it, and the check does
  * not catch that.
  *
+ * The switch device is the one the device tree names: the cnc node's
+ * CNC_INTERLOCK_SWITCHES_PROP property points at the machine's gpio-keys
+ * node, and only an input device whose parent is that node is attached. A
+ * cnc node without the property attaches nothing, so the line stays high.
+ *
  * The policy is deliberately free of kernel dependencies so it can be built
  * and exercised on the host; the kernel glue (an input handler on the
  * gpio-keys switch device) is compiled only under __KERNEL__.
@@ -69,11 +74,11 @@
 #define CNC_INTERLOCK_SW_CODE 5
 
 /**
- * The switch device the handler binds to: the machine device tree's
- * gpio-keys node of this name, and no other device that happens to report
- * the same switch code.
+ * The cnc node's property that names the switch device the handler binds
+ * to: a phandle to the machine's gpio-keys node. No other device that
+ * happens to report the same switch code is attached.
  */
-#define CNC_INTERLOCK_SWITCH_NODE "switches"
+#define CNC_INTERLOCK_SWITCHES_PROP "interlock-switches"
 
 /** How often each attached device's reading is checked against its own
  *  switch state, milliseconds. */
@@ -112,6 +117,9 @@ struct cnc_interlock {
   struct list_head handles;
   /** Runs the check every CNC_INTERLOCK_POLL_MS. */
   struct hrtimer poll_timer;
+  /** The switch device's node (CNC_INTERLOCK_SWITCHES_PROP), held from
+   *  register to unregister; NULL attaches nothing. */
+  struct device_node *switches;
 #endif
 };
 
@@ -135,17 +143,19 @@ void cnc_interlock_event(struct cnc_interlock *il, struct cnc_interlock_dev *dev
 void cnc_interlock_check(struct cnc_interlock *il, struct cnc_interlock_dev *dev, bool state_open);
 /** The level the policy wants on the line for the current state. */
 int cnc_interlock_level(const struct cnc_interlock *il);
-/** Whether a device whose parent has a device tree node named @node_name
- *  (NULL: no node) with a gpio-keys compatible (@gpio_keys) is the switch
- *  device the handler binds to. */
-bool cnc_interlock_is_switch_device(const char *node_name, bool gpio_keys);
+/** Whether a device whose parent's device tree node is @parent_node (NULL:
+ *  none) is the switch device the handler binds to: the node the cnc node
+ *  names, @switch_node (NULL: none named, so no device is). */
+bool cnc_interlock_is_switch_device(const void *parent_node, const void *switch_node);
 
 #ifdef __KERNEL__
 /* ---- kernel glue ---- */
 
 /** Registers the input handler and starts the checks; call after
- *  cnc_interlock_init(). */
-int cnc_interlock_register(struct cnc_interlock *il, const char *name);
+ *  cnc_interlock_init(). @switches is the switch device's node
+ *  (CNC_INTERLOCK_SWITCHES_PROP), whose reference the handler takes; NULL
+ *  attaches nothing. */
+int cnc_interlock_register(struct cnc_interlock *il, const char *name, struct device_node *switches);
 /** Stops the checks and unregisters the input handler; the line is left
  *  in the blocked state. */
 void cnc_interlock_unregister(struct cnc_interlock *il);

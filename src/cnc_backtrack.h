@@ -49,7 +49,8 @@
  * The arithmetic is kept free of kernel dependencies so the host test can
  * pin it. The run-start gate's answer from what the ring reports, when a
  * failed channel-0 transfer leaves the engine's state unknown and halts it,
- * and the run start's claim and commit live here for the same reason.
+ * the run start's claim and its commit, the enable's commit, and the
+ * reboot stop's rules live here for the same reason.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -263,13 +264,18 @@ static inline bool cnc_start_faulted(uint32_t triggered, uint32_t pending,
  * (cnc_start_faulted); @stopped, a stop landed since the claim
  * (cnc_start_stopped); @state, the driver's state; @unknown, whether the
  * engine's state is unknown (cnc_engine_after), which another caller's
- * failed transfer can make it in that window. -EPERM for a fault, a stop
- * that landed or a state that is neither idle nor disabled; -EIO for an
- * unknown engine; 0 to commit the run.
+ * failed transfer can make it in that window; @shut_down, the reboot stop
+ * has run (cnc_shutdown_errno). -ESHUTDOWN once the reboot stop has run;
+ * -EPERM for a fault, a stop that landed or a state that is neither idle
+ * nor disabled; -EIO for an unknown engine; 0 to commit the run.
  */
 static inline int cnc_run_commit_errno(bool faulted, bool stopped,
-                                       enum cnc_state state, bool unknown)
+                                       enum cnc_state state, bool unknown,
+                                       bool shut_down)
 {
+  if (shut_down) {
+    return -ESHUTDOWN;
+  }
   if (faulted) {
     return -EPERM;
   }
@@ -280,6 +286,52 @@ static inline int cnc_run_commit_errno(bool faulted, bool stopped,
     return -EIO;
   }
   return 0;
+}
+
+/**
+ * The reboot stop (a halt, power-off or reboot, orderly or forced: the
+ * reboot notifier, then the shutdown hook) marks the driver shut down, for
+ * good: from then on an enable and a run start are refused with
+ * -ESHUTDOWN (cnc_shutdown_errno at their start, and in their commits,
+ * cnc_enable_commit_errno and cnc_run_commit_errno), and every stop takes
+ * the shutdown pin set (cnc_stop_takes_shutdown_pins). The stop leaves the
+ * state disabled, a fault kept as a fault so that it reads as one to the
+ * end (cnc_reboot_stop_state).
+ */
+static inline int cnc_shutdown_errno(bool shut_down)
+{
+  return shut_down ? -ESHUTDOWN : 0;
+}
+
+/** The state the reboot stop leaves from @state. */
+static inline enum cnc_state cnc_reboot_stop_state(enum cnc_state state)
+{
+  return state == STATE_FAULT ? STATE_FAULT : STATE_DISABLED;
+}
+
+/** Whether a stop to @next_state takes the shutdown pin set (FIRE Hi-Z,
+ *  LASER_ON_HEAD and CHG_PUMP low, the laser latch reset asserted, the
+ *  steppers in reset and asleep, their drivers disabled) rather than the
+ *  stop set (FIRE Hi-Z, LASER_ON_HEAD and CHG_PUMP low, the step lines
+ *  low): a disable's, and every stop once the driver is shut down. */
+static inline bool cnc_stop_takes_shutdown_pins(enum cnc_state next_state, bool shut_down)
+{
+  return next_state == STATE_DISABLED || shut_down;
+}
+
+/**
+ * The enable's commit, taken under status_lock once the steppers are
+ * powered: @faulted, a fatal fault is triggered; @shut_down, the reboot
+ * stop has run. -ESHUTDOWN once it has (the caller puts the shutdown pin
+ * set back, which holds the drivers off, and leaves the 40 V rail as this
+ * enable left it), -EPERM for a fault, 0 to commit.
+ */
+static inline int cnc_enable_commit_errno(bool faulted, bool shut_down)
+{
+  if (shut_down) {
+    return -ESHUTDOWN;
+  }
+  return faulted ? -EPERM : 0;
 }
 
 /**

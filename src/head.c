@@ -23,6 +23,8 @@
  */
 
 #include "head_private.h"
+#include "head_format.h"
+#include "head_safe.h"
 #include "head_verify.h"
 #include "uapi/glowforge.h"
 #include "device_attr.h"
@@ -103,69 +105,138 @@ static int head_write_report(struct i2c_client *client, int reg, int value, int 
 }
 
 
-int head_write_word_held(struct i2c_client *client, int reg, uint16_t value)
+/* A word write the head holds, under its lock, with no refusal: the
+ * held helpers' own write, and the safe state's. */
+static int head_write_word_locked(struct i2c_client *client, int reg, uint16_t value)
 {
-  struct head_data *self = i2c_get_clientdata(client);
   const struct head_write_io io = {
     head_io_write_word, head_io_read_word, head_io_pause, client,
   };
-  int got, ret;
+  int got = 0;
+  int ret = head_write_held(&io, reg, value, reg, 0xffff, value, &got);
+
+  return head_write_report(client, reg, value, ret, got);
+}
+
+/* A group register's bits set or cleared, held, under the lock, with no
+ * refusal. */
+static int head_write_bits_locked(struct i2c_client *client, int grp, uint8_t bits, int set)
+{
+  const struct head_write_io io = {
+    head_io_write_byte, head_io_read_byte, head_io_pause, client,
+  };
+  int wreg = grp | (set ? HEAD_REG_BITS_SET : HEAD_REG_BITS_CLEAR);
+  int got = 0;
+  int ret = head_write_held(&io, wreg, bits, grp, bits, set ? bits : 0, &got);
+
+  return head_write_report(client, wreg, bits, ret, got);
+}
+
+
+int head_write_word_held(struct i2c_client *client, int reg, uint16_t value)
+{
+  struct head_data *self = i2c_get_clientdata(client);
+  int ret;
 
   mutex_lock(&self->lock);
-  ret = head_write_held(&io, reg, value, reg, 0xffff, value, &got);
+  ret = head_write_refused(self->shut_down, reg == HEAD_REG_UV_LED || reg == HEAD_REG_MSR_LASER);
+  if (!ret)
+    ret = head_write_word_locked(client, reg, value);
   mutex_unlock(&self->lock);
-  return head_write_report(client, reg, value, ret, got);
+  return ret;
 }
 
 
 int head_write_bits_held(struct i2c_client *client, int grp, uint8_t bits, int set)
 {
   struct head_data *self = i2c_get_clientdata(client);
-  const struct head_write_io io = {
-    head_io_write_byte, head_io_read_byte, head_io_pause, client,
-  };
-  int wreg = grp | (set ? HEAD_REG_BITS_SET : HEAD_REG_BITS_CLEAR);
-  int got, ret;
+  int ret;
 
   mutex_lock(&self->lock);
-  ret = head_write_held(&io, wreg, bits, grp, bits, set ? bits : 0, &got);
+  ret = head_write_refused(self->shut_down, grp == HEAD_REG_RW_GRP &&
+                           (bits & (HEAD_REG_RW_Z_ENABLE | HEAD_REG_RW_Z_CURRENT | HEAD_REG_RW_Z_MODE)));
+  if (!ret)
+    ret = head_write_bits_locked(client, grp, bits, set);
   mutex_unlock(&self->lock);
-  return head_write_report(client, wreg, bits, ret, got);
+  return ret;
 }
+
+
+/* head_safe.h's steps; ctx is the driver data. */
+static void head_op_lock(void *ctx)
+{
+  struct head_data *self = ctx;
+  mutex_lock(&self->lock);
+}
+
+static void head_op_unlock(void *ctx)
+{
+  struct head_data *self = ctx;
+  mutex_unlock(&self->lock);
+}
+
+static void head_op_say(void *ctx)
+{
+  struct head_data *self = ctx;
+  dev_info(self->dev, "making safe");
+}
+
+/* Both bits are active low: set = driver disabled, low current. */
+static int head_op_lens_off(void *ctx)
+{
+  struct head_data *self = ctx;
+  int ret = head_write_bits_locked(to_i2c_client(self->dev), HEAD_REG_RW_GRP,
+                                   HEAD_REG_RW_Z_ENABLE | HEAD_REG_RW_Z_CURRENT, 1);
+  if (ret < 0)
+    dev_err(self->dev, "cannot de-energize the lens motor: %d", ret);
+  return ret;
+}
+
+static int head_op_laser_off(void *ctx)
+{
+  struct head_data *self = ctx;
+  int ret = head_write_word_locked(to_i2c_client(self->dev), HEAD_REG_MSR_LASER, 0);
+  if (ret < 0)
+    dev_err(self->dev, "cannot turn off the measure laser: %d", ret);
+  return ret;
+}
+
+static int head_op_uv_off(void *ctx)
+{
+  struct head_data *self = ctx;
+  int ret = head_write_word_locked(to_i2c_client(self->dev), HEAD_REG_UV_LED, 0);
+  if (ret < 0)
+    dev_err(self->dev, "cannot turn off the UV LED: %d", ret);
+  return ret;
+}
+
+static const struct head_safe_ops head_safe_ops = {
+  .lock = head_op_lock,
+  .unlock = head_op_unlock,
+  .say = head_op_say,
+  .lens_off = head_op_lens_off,
+  .laser_off = head_op_laser_off,
+  .uv_off = head_op_uv_off,
+};
 
 
 /**
  * Puts the head in its safe state: emitters off, lens motor de-energized.
  *
  * Runs from the dead man's switch chain, which is blocking, so the I2C writes
- * are allowed here; head_remove() uses it too.
+ * are allowed here; the head/safe attribute (every controller reap), the
+ * probe, shutdown and head_remove() use it too. The head MCU keeps its
+ * registers across a reset of the SoC, so an emitter a previous boot left
+ * on is still on at the probe.
  *
  * Deliberately not touched: air assist, purge air, and the white LED. The
  * cooling engine owns the head fans, and airflow after an aborted cut is
  * wanted rather than stopped; the white LED is the camera lamp, owned by the
  * control daemon. Turning either off here would fight its owner.
  */
-static void head_make_safe(struct head_data *self)
+int head_make_safe(struct head_data *self)
 {
-  struct i2c_client *client = to_i2c_client(self->dev);
-  int ret;
-
-  dev_info(self->dev, "making safe");
-
-  /* Both bits are active low: set = driver disabled, low current. */
-  ret = head_write_bits_held(client, HEAD_REG_RW_GRP,
-    HEAD_REG_RW_Z_ENABLE | HEAD_REG_RW_Z_CURRENT, 1);
-  if (ret < 0) {
-    dev_err(self->dev, "cannot de-energize the lens motor: %d", ret);
-  }
-  ret = head_write_word_held(client, HEAD_REG_MSR_LASER, 0);
-  if (ret < 0) {
-    dev_err(self->dev, "cannot turn off the measure laser: %d", ret);
-  }
-  ret = head_write_word_held(client, HEAD_REG_UV_LED, 0);
-  if (ret < 0) {
-    dev_err(self->dev, "cannot turn off the UV LED: %d", ret);
-  }
+  return head_safe_make(&head_safe_ops, self);
 }
 
 
@@ -208,6 +279,11 @@ int head_probe(struct i2c_client *client)
     ret = -ENODEV;
     goto failed_head_init;
   }
+
+  /* Whatever the last boot left on (the head keeps its registers across a
+   * reset of the SoC) goes off before anything else here runs. A step that
+   * does not hold is named and the probe goes on. */
+  head_make_safe(self);
 
   /* The beam detector's coefficients are left as the head's firmware sets
    * them: each firmware version has its own defaults, and they shape only
@@ -256,4 +332,22 @@ void head_remove(struct i2c_client *client)
   mutex_destroy(&self->lock);
   dev_info(&client->dev, "%s: done", __func__);
   return;
+}
+
+
+/**
+ * Halt, power-off and reboot (orderly or forced: every kernel restart runs
+ * the shutdown hooks; an emergency restart and a panic run none): the head
+ * marked shut down and made safe, in one hold of its lock, the mark first
+ * (head_safe.h), so no write lands between them and every later emitter
+ * and lens write is refused. The head keeps its registers across the reset,
+ * so an emitter left on here would still be on in the next boot until the
+ * probe.
+ */
+void head_shutdown(struct i2c_client *client)
+{
+  struct head_data *self = i2c_get_clientdata(client);
+  if (!head_enabled || !self)
+    return;
+  head_safe_shutdown(&head_safe_ops, self, &self->shut_down);
 }

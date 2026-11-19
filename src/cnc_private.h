@@ -44,12 +44,6 @@
 #include <linux/platform_data/dma-imx-sdma.h>
 #include <linux/platform_data/epit-imx.h>
 
-/* If 1, installs the handlers that stop the engine and park the outputs at
- * an oops and at a kernel panic. SDMA and EPIT run without the ARM core, so
- * a panic mid-cut otherwise leaves the machine playing out the rest of the
- * ring. */
-#define INSTALL_PANIC_HANDLER 1
-
 struct cnc;
 
 /**
@@ -454,7 +448,8 @@ struct cnc_status {
   unsigned int running_backward:1; /* if 1, the current run consumes the ring backward */
   unsigned int streaming:1; /* if 1, a feeder declared live streaming: end-of-data is an underrun */
   unsigned int engine_unknown:1; /* if 1, a failed channel-0 transfer left the engine's state unknown (cnc_engine_note) */
-  unsigned int reserved:9;
+  unsigned int shut_down:1; /* if 1, the reboot stop has run: enables and runs are refused (cnc_shutdown_errno) */
+  unsigned int reserved:8;
 } __attribute__((packed));
 
 
@@ -587,12 +582,15 @@ struct cnc {
   /** Latched counts from the last window (laser_*_sampled attrs). */
   u32 laser_on_sampled;
   u32 laser_pgood_sampled;
-#if INSTALL_PANIC_HANDLER
-  /** Allows us to shut everything down if there's a panic */
+  /** Stops the engine and parks the outputs at a panic: SDMA and EPIT run
+   *  without the ARM core, so without it a panic mid-cut plays out the rest
+   *  of the ring. */
   struct notifier_block panic_notifier;
   /** The same safing at an oops, after the oops header and before the rest */
   struct notifier_block die_notifier;
-#endif
+  /** Stops the engine at a halt, power-off or reboot, before any device's
+   *  shutdown hook runs (cnc_reboot_handler). */
+  struct notifier_block reboot_notifier;
 };
 
 

@@ -93,9 +93,15 @@ static struct i2c_device_id head_idtable[] = {
   {},
 };
 
+/* Every driver has a shutdown hook (halt, power-off and reboot, orderly or
+ * forced): the stepper driver's stops the engine (its reboot notifier
+ * stops it earlier still, before any hook runs), the head's and the PIC's
+ * make their outputs safe, the thermal driver's takes the heat sources
+ * off. */
 static struct i2c_driver head = {
   .probe =  head_probe,
   .remove = head_remove,
+  .shutdown = head_shutdown,
   .id_table = head_idtable,
   .driver = {
     .name =   "glowforge_head",
@@ -140,6 +146,7 @@ static struct of_device_id cnc_dt_ids[] = {
 static struct platform_driver cnc = {
   .probe  = cnc_probe,
   .remove = cnc_remove,
+  .shutdown = cnc_shutdown,
   .driver = {
     .name = "glowforge_cnc",
     .owner = THIS_MODULE,

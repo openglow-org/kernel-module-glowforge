@@ -230,9 +230,11 @@ struct pic_close_ops {
  *  closed next: every later transfer is refused (the LED trigger's,
  *  every attribute's, a controller's current write), so the reset that
  *  follows cannot cut one, and a PIC that keeps its power across the reset
- *  stays in step. The LED queue is flushed last; what it holds is refused.
- *  Nothing is written to the PIC here unless a pre-close op is given
- *  (pic_bus_close); without one its outputs keep their values. */
+ *  stays in step. The driver's pre-close op writes every output zero in
+ *  the close's hold of the lock (pic.c's pic_bus_op_zero: the stepper
+ *  current DACs, the lid lamp, the button LEDs), so the PIC keeps its
+ *  outputs at zero across the reset. The LED queue is flushed last; what
+ *  it holds is refused. */
 static inline void pic_close(const struct pic_close_ops *o, void *ctx)
 {
   o->stop_sampler(ctx);

@@ -47,6 +47,7 @@
 #include <linux/kthread.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/panic_notifier.h>
+#include <linux/reboot.h>
 #include <linux/sched.h>
 
 /** Module parameters */
@@ -419,7 +420,7 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
    * status_lock and from atomic contexts (SDMA tasklet, fault tasklet,
    * panic notifier). Callers that disable (cnc_disable, deadman close)
    * power the supply off after releasing the lock. */
-  if (next_state == STATE_DISABLED) {
+  if (cnc_stop_takes_shutdown_pins(next_state, self->status.shut_down)) {
     io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
   }
   /* Otherwise, just ensure the laser and stepper lines are low */
@@ -835,8 +836,14 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
   faulted = cnc_start_faulted(self->status.triggered_faults, (u32)self->pending_faults,
                               _cnc_live_faults(self), self->ignored_faults);
   ret = cnc_run_commit_errno(faulted, cnc_start_stopped(&self->start, stop_gen),
-                             self->status.state, self->status.engine_unknown);
-  if (ret == -EPERM && self->status.triggered_faults) {
+                             self->status.state, self->status.engine_unknown,
+                             self->status.shut_down);
+  if (ret == -ESHUTDOWN) {
+    /* The reboot stop landed while this start powered the steppers: the
+     * shutdown pin set back, which holds the drivers off; the rail as this
+     * start left it. */
+    io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+  } else if (ret == -EPERM && self->status.triggered_faults) {
     dev_err(self->dev, "attempt to start in fault state");
   } else if (ret == -EPERM && faulted) {
     dev_err(self->dev, "run refused: a stepper fault is pending or its line reads asserted");
@@ -888,7 +895,7 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
   spin_unlock_bh(&self->status_lock);
   mutex_unlock(&self->pulsebuf_lock);
 
-  if (ret && !was_powered) {
+  if (ret && ret != -ESHUTDOWN && !was_powered) {
     stepper_power_off(self); /* undo the speculative power-on */
   }
   return ret;
@@ -914,13 +921,17 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
   unsigned int stop_gen = 0;
 
   spin_lock_bh(&self->status_lock);
-  ret = cnc_start_claim(&self->start, self->status.state, &stop_gen);
-  /* A run already in flight is refused with nothing logged. */
-  if (ret && self->status.state != STATE_RUNNING) {
-    if (self->start.claimed) {
-      dev_err(self->dev, "run refused: another run start is in progress");
-    } else {
-      dev_err(self->dev, "cannot start in fault state");
+  /* Nothing starts once the reboot stop has run (cnc_backtrack.h). */
+  ret = cnc_shutdown_errno(self->status.shut_down);
+  if (!ret) {
+    ret = cnc_start_claim(&self->start, self->status.state, &stop_gen);
+    /* A run already in flight is refused with nothing logged. */
+    if (ret && self->status.state != STATE_RUNNING) {
+      if (self->start.claimed) {
+        dev_err(self->dev, "run refused: another run start is in progress");
+      } else {
+        dev_err(self->dev, "cannot start in fault state");
+      }
     }
   }
   spin_unlock_bh(&self->status_lock);
@@ -1120,7 +1131,11 @@ int cnc_enable(struct cnc *self)
    * taken under the lock (the reads do not sleep): an edge between the
    * snapshot and the clear would otherwise be consumed and lost. */
   live_faults = _cnc_live_faults(self);
-  switch (self->status.state) {
+  /* Nothing is powered on once the reboot stop has run (cnc_backtrack.h). */
+  ret = cnc_shutdown_errno(self->status.shut_down);
+  if (ret) {
+    /* refused */
+  } else switch (self->status.state) {
     case STATE_DISABLED:
       if (self->status.triggered_faults & fatal_fault_conditions) {
         dev_err(self->dev, "driver(s) in fault state; not powering on");
@@ -1159,15 +1174,20 @@ int cnc_enable(struct cnc *self)
    * no fault raced in before committing the state change. */
   stepper_power_on_unchecked(self);
   spin_lock_bh(&self->status_lock);
-  if (self->status.triggered_faults & fatal_fault_conditions) {
-    ret = -EPERM;
-  } else if (self->status.state == STATE_DISABLED ||
-             self->status.state == STATE_FAULT) {
+  ret = cnc_enable_commit_errno(self->status.triggered_faults & fatal_fault_conditions,
+                                self->status.shut_down);
+  if (ret == -ESHUTDOWN) {
+    /* The reboot stop landed while this enable powered the steppers: the
+     * shutdown pin set back, which holds the drivers off; the rail as this
+     * enable left it. */
+    io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+  } else if (!ret && (self->status.state == STATE_DISABLED ||
+                      self->status.state == STATE_FAULT)) {
     self->status.state = STATE_IDLE;
     cnc_notify_state_changed(self);
   }
   spin_unlock_bh(&self->status_lock);
-  if (ret) {
+  if (ret == -EPERM) {
     dev_err(self->dev, "fault during power-on; disabling again");
     stepper_power_off(self);
   }
@@ -1804,7 +1824,6 @@ static void beam_detect_latch_reset(struct cnc *self)
 }
 
 
-#if INSTALL_PANIC_HANDLER
 /* The safing a dying kernel can still do. Runs on the atomic panic and die
  * chains, so this does only what cannot sleep, take a mutex, or wait on
  * another context:
@@ -1851,7 +1870,48 @@ static int cnc_die_handler(struct notifier_block *nb, unsigned long action, void
   }
   return NOTIFY_DONE;
 }
-#endif
+
+
+/* A halt, power-off or reboot. Every kernel restart, orderly or forced
+ * (reboot -f, with userspace alive and the pulse device still open), runs
+ * the reboot notifiers before any device's shutdown hook, whatever order
+ * the devices then shut down in: the engine stops here first, so the
+ * PIC's shutdown zeroes its stepper current DACs with nothing stepping
+ * whether it runs before this device's hook or after it. The driver is
+ * marked shut down, so no enable or run start is taken after this, and
+ * the stop is a disable's without the regulator (cnc_backtrack.h): the
+ * EPIT and the SDMA event stopped, the charge-pump feed ended (its next
+ * callback finds the state changed; the HV one-shot then drops in its own
+ * time), the shutdown pin set (FIRE Hi-Z, LASER_ON_HEAD and CHG_PUMP low,
+ * the laser latch reset asserted, the steppers in reset and asleep, their
+ * drivers disabled), the state disabled, a fault kept as a fault. The
+ * 40 V rail is left as it is, as the panic notifier leaves it: the reset
+ * that follows takes the rest. Taking it twice (the notifier, then the
+ * shutdown hook) repeats the same writes. An emergency restart and a
+ * panic run neither (the panic and die notifiers cover those). */
+static void cnc_stop_for_shutdown(struct cnc *self)
+{
+  enum cnc_state was;
+  spin_lock_bh(&self->status_lock);
+  was = self->status.state;
+  self->status.shut_down = 1;
+  _driver_stop(self, cnc_reboot_stop_state(was));
+  spin_unlock_bh(&self->status_lock);
+  dev_info(self->dev, "shutdown: the engine stopped (it was %s)", cnc_string_for_state(was));
+}
+
+static int cnc_reboot_handler(struct notifier_block *nb, unsigned long action, void *data)
+{
+  cnc_stop_for_shutdown(container_of(nb, struct cnc, reboot_notifier));
+  return NOTIFY_DONE;
+}
+
+void cnc_shutdown(struct platform_device *pdev)
+{
+  struct cnc *self = platform_get_drvdata(pdev);
+  if (!cnc_enabled || !self) { return; }
+  cnc_stop_for_shutdown(self);
+}
 
 
 int cnc_probe(struct platform_device *pdev)
@@ -2079,8 +2139,18 @@ int cnc_probe(struct platform_device *pdev)
     goto failed_create_link;
   }
 
-  /* The interlock's input handler and its checks. */
-  ret = cnc_interlock_register(&self->interlock, "glowforge-interlock");
+  /* The interlock's input handler and its checks, on the switch device the
+   * cnc node names. A tree that names none attaches nothing: the line
+   * stays high, and the laser cannot fire, until it does. */
+  {
+    struct device_node *switches = of_parse_phandle(pdev->dev.of_node,
+                                                    CNC_INTERLOCK_SWITCHES_PROP, 0);
+    if (!switches) {
+      dev_err(&pdev->dev, "the device tree names no %s: the interlock latch stays set",
+              CNC_INTERLOCK_SWITCHES_PROP);
+    }
+    ret = cnc_interlock_register(&self->interlock, "glowforge-interlock", switches);
+  }
   if (ret) {
     dev_err(&pdev->dev, "failed to register the interlock input handler: %d", ret);
     goto failed_interlock_register;
@@ -2104,13 +2174,14 @@ int cnc_probe(struct platform_device *pdev)
   stepper_power_on(self);
 #endif
 
-#if INSTALL_PANIC_HANDLER
   /* Register the panic and oops handlers */
   self->panic_notifier.notifier_call = cnc_panic_handler;
   atomic_notifier_chain_register(&panic_notifier_list, &self->panic_notifier);
   self->die_notifier.notifier_call = cnc_die_handler;
   register_die_notifier(&self->die_notifier);
-#endif
+  /* And the engine's stop at a halt, power-off or reboot. */
+  self->reboot_notifier.notifier_call = cnc_reboot_handler;
+  register_reboot_notifier(&self->reboot_notifier);
 
   /* Start the free-running laser-safety sampler now that the GPIOs are up. */
   hrtimer_start(&self->laser_sample_timer, laser_sample_interval_ktime, HRTIMER_MODE_REL_SOFT);
@@ -2194,10 +2265,9 @@ void cnc_remove(struct platform_device *pdev)
   hrtimer_cancel(&self->charge_pump_timer);
   hrtimer_cancel(&self->laser_sample_timer);
   cnc_liveness_stop(self);
-#if INSTALL_PANIC_HANDLER
   atomic_notifier_chain_unregister(&panic_notifier_list, &self->panic_notifier);
   unregister_die_notifier(&self->die_notifier);
-#endif
+  unregister_reboot_notifier(&self->reboot_notifier);
   /* Only now release the hardware. */
   io_release_pwms(&self->laser_pwm, 1);
   stepper_power_off(self);
