@@ -79,8 +79,13 @@ extern int cnc_enabled;
 
 /** Number of bits of PWM resolution */
 #define LASER_PWM_BITS          7
-/** Laser power duty cycle when idle */
-#define LASER_PWM_IDLE_DUTY     65535
+/**
+ * The laser PWM sample (PWMSAR) from probe on and at every plain run start:
+ * zero duty, the least energetic value there is. A stream sets its power
+ * with a power byte before its first FIRE byte; one that does not plays
+ * its first pulses at zero duty, not at a power left from earlier.
+ */
+#define LASER_PWM_IDLE_SAMPLE   0
 
 /**
  * How often the charge pump input is pulsed while running
@@ -295,11 +300,12 @@ int cnc_set_ramp_rate_hz_per_s(struct cnc *self, u32 hz_per_s)
   }
 
   spin_lock_bh(&self->status_lock);
-  /* Ramp rate changes are forbidden while running */
-  /* (this includes controlled acceleration/deceleration) */
-  if (unlikely(self->status.state == STATE_RUNNING)) {
-    ret = -EBUSY;
-  } else {
+  /* Ramp rate changes are forbidden while running (this includes
+   * controlled acceleration/deceleration) and while a run start holds the
+   * claim: the start sized its resume lead and its backtrack bound on the
+   * rate it read. */
+  ret = cnc_start_rates_errno(&self->start, self->status.state);
+  if (!ret) {
     self->ramp_step_freq_delta = hz_per_s / RAMP_UPDATES_PER_SEC;
   }
   spin_unlock_bh(&self->status_lock);
@@ -316,11 +322,12 @@ int cnc_set_step_frequency(struct cnc *self, u32 freq)
   }
 
   spin_lock_bh(&self->status_lock);
-  /* Step frequency changes are forbidden while running */
-  /* (this includes controlled acceleration/deceleration) */
-  if (unlikely(self->status.state == STATE_RUNNING)) {
-    ret = -EBUSY;
-  } else {
+  /* Step frequency changes are forbidden while running (this includes
+   * controlled acceleration/deceleration) and while a run start holds the
+   * claim: the start sized its resume lead and its backtrack bound on the
+   * frequency it read. */
+  ret = cnc_start_rates_errno(&self->start, self->status.state);
+  if (!ret) {
     self->step_freq = freq;
     self->ramp_step_freq = freq;
     /* ramp_step_freq_delta is independent of step_freq; it is set via ramp_rate */
@@ -422,8 +429,23 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
 
   dev_dbg(self->dev, "stopped.");
   self->status.state = next_state;
-  self->stop_generation++;
+  cnc_start_stop(&self->start);
   cnc_notify_state_changed(self);
+}
+
+
+/* The stepper fault lines that read asserted now (active low), a bit per
+ * line. The reads do not sleep, so status_lock may be held. */
+static u32 _cnc_live_faults(struct cnc *self)
+{
+  u32 live = 0;
+  int i;
+  for (i = 0; i < NUM_STEPPER_FAULT_SIGNALS; i++) {
+    if (gpio_get_value(self->gpios[stepper_fault_gpios[i]]) == 0) {
+      live |= (1 << i);
+    }
+  }
+  return live;
 }
 
 
@@ -649,9 +671,228 @@ struct cnc_run_options {
   unsigned int accelerate:1;
   /** 0 to come to an immediate stop at end of data, 1 to decelerate. */
   unsigned int decelerate:1;
-  /** 0 to reset laser power PWM duty cycle at end of data, 1 to preserve. */
+  /** 0 to reset the laser PWM to zero duty at the run start, 1 to keep the
+   *  duty in force. */
   unsigned int preserve_power:1;
 } __attribute__((packed));
+
+/**
+ * The run start once it holds the claim (cnc_run_with_options): the lead
+ * check, the run gate, the script check, the run's context, the power-on
+ * and the idle duty, then the commit under status_lock. @stop_gen is the
+ * stop generation the claim was taken at. A refused commit undoes the
+ * speculative power-on before it returns; the caller gives the claim back
+ * after that, so no other start can begin between the refusal and the
+ * undo.
+ */
+static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
+                           unsigned int stop_gen)
+{
+  uint32_t regs[3];
+  u32 laser_inhibit;
+  uint32_t num_steps = opts.num_steps;
+  bool was_powered, faulted;
+  int ret;
+
+  /* A resume's laser-off lead must outlast its acceleration at the step
+   * frequency and ramp in force (cnc_ramp.h): a lead that ends inside the
+   * ramp plays the job's FIRE bytes below the commanded speed, from 900 Hz
+   * up. Refused before anything about the run changes. The claim holds
+   * both values: their setters refuse while it is held. */
+  if (opts.accelerate && !opts.backward) {
+    ret = cnc_resume_lead_errno(opts.num_steps, self->step_freq,
+                                self->ramp_step_freq_delta);
+    if (ret) {
+      dev_err(self->dev, "resume refused: a lead of %u bytes ends inside "
+              "the %u-byte acceleration to %u Hz", (unsigned)opts.num_steps,
+              cnc_ramp_accel_bytes(self->step_freq, self->ramp_step_freq_delta),
+              self->step_freq);
+      return ret;
+    }
+  }
+
+  /* Ensure there is enough data enqueued. (may sleep) A run request on an
+   * empty ring is refused with -ENODATA, which is the answer: a live feeder
+   * whose run was refused while the engine still played a tail keeps the
+   * request and makes it again once the engine is idle, and by then the
+   * engine has usually played the bytes as a continuation of that tail.
+   * That happens at most job ends, so the refusal logs at debug level.
+   * A head sync that fails is refused with -EIO instead, never as an
+   * empty ring: the feeder takes -ENODATA at idle for bytes it already
+   * played. The sync logs the fetch's error (cnc_buffer_sync_head). */
+  ret = cnc_buffer_run_gate(self);
+  if (ret) {
+    if (ret == -ENODATA) {
+      dev_dbg(self->dev, "run requested with no data enqueued");
+    }
+    return ret;
+  }
+
+  /* Ensure the SDMA program RAM is intact before starting. (may sleep) */
+  ret = verify_sdma_script(self);
+  if (ret) {
+    return ret;
+  }
+
+  /* The backtrack check, the scratch-register snapshot, and the state
+   * commit below must be consistent against a concurrent writer or
+   * clear on the shared (inheritable) fd. */
+  mutex_lock(&self->pulsebuf_lock);
+
+  /* A backward run may only walk over data that is played, genuine and
+   * still resident. Refuse a longer request rather than quietly running
+   * a shorter one: the caller sizes its laser-on lead to the distance it
+   * asked for, so a silent shortfall puts the beam back on ahead of the
+   * pause point and leaves an unburned length in the cut. */
+  if (opts.backward) {
+    uint32_t max_steps = cnc_buffer_max_backtrack_length(self);
+    if (num_steps > max_steps) {
+      dev_err(self->dev, "backtrack of %u steps refused; %u retained",
+              num_steps, max_steps);
+      mutex_unlock(&self->pulsebuf_lock);
+      return -EPERM;
+    }
+  }
+
+  /* Set direction and interrupt point. */
+  /* If processing backward, set scratch5 to ensure the DMA engine doesn't */
+  /* go past the oldest data byte. Wraparound in subtraction is OK. */
+  regs[0] /* scratch5 */ =
+   (!opts.backward) ? self->pulsebuf_fifo.kfifo.in
+                    : cnc_buffer_backtrack_dead_stop(self);
+    /* Note when running backward: it would be incorrect to set scratch5 */
+    /* to (self->pulsebuf_fifo.kfifo.in-num_steps). When head == tail, */
+    /* the DMA engine will come to a dead stop. But when backtracking we */
+    /* want to *decelerate* after num_steps, and only come to a dead stop */
+    /* if we run out of room to backtrack. The dead stop is the oldest */
+    /* byte that is still genuine job data: the start of the job while it */
+    /* fits the ring, one byte less than a ring back once a live feed has */
+    /* wrapped it (cnc_backtrack_span). */
+  regs[1] /* scratch6 */ = (!opts.backward) ? 0x00000001 : 0xFFFFFFFF;
+  regs[2] /* scratch7 */ = num_steps;
+
+  ret = cnc_engine_note(self, sdma_set_regs(self->sdmac, regs, scratch5, sizeof(regs)),
+                        CNC_XFER_CHANGES_RING);
+  if (ret) {
+    dev_err(self->dev, "failed to set channel context");
+    mutex_unlock(&self->pulsebuf_lock);
+    return ret;
+  }
+  /* The resume lead: an accelerating forward run plays laser-less until
+   * its waypoint, and the script owns that. It masks the laser bits out
+   * of every GPIO word it writes until the waypoint byte clears the
+   * mask, so the host never touches the GPIO data register while the
+   * script runs (a host write goes through gpiolib's shadow of the
+   * register and would clobber the script's direction and step bits
+   * mid-byte). A resume with no waypoint stays laser-less for the whole
+   * run. Written on every run, so a ramp stopped short of its waypoint
+   * leaves nothing behind for the next one. */
+  laser_inhibit = (opts.accelerate && !opts.backward) ? laser_inhibit_bits(self) : 0;
+  ret = cnc_engine_note(self, sdma_set_reg(self->sdmac, &laser_inhibit, SDMA_CTX_LASER_INHIBIT),
+                        CNC_XFER_CHANGES_RING);
+  if (ret) {
+    dev_err(self->dev, "failed to set the laser inhibit");
+    mutex_unlock(&self->pulsebuf_lock);
+    return ret;
+  }
+  /* The end-of-data mailbox starts clear; the script sets it once the
+   * data runs out, before it signals. */
+  WRITE_ONCE(*self->sdma_mailbox, 0);
+
+  /* Power the steppers BEFORE taking the status lock: regulator operations
+   * may sleep (regulator rdev mutex), so they must never run under
+   * spin_lock_bh. The fault check below still gates the actual run start;
+   * if a fault raced in, we compensate by powering back off, but only if
+   * the steppers were off when we entered. A plain run resets the laser
+   * PWM to zero duty in the register itself: the power bytes of earlier
+   * runs wrote it past the PWM framework, which still holds the duty it
+   * last applied and would skip a request for that same duty. The script
+   * is parked, so nothing else writes the register now. */
+  was_powered = (regulator_is_enabled(self->supply_40v) > 0);
+  stepper_power_on_unchecked(self);
+  if (!opts.preserve_power) {
+    io_pwm_write_sample(&self->laser_pwm, LASER_PWM_IDLE_SAMPLE);
+  }
+
+  /* The interlock line from the switch device's own state, now: the
+   * run does not start on a reading that events alone kept. */
+  cnc_interlock_poll(&self->interlock);
+
+  /* We could have transitioned to FAULT between the start of the function
+   * and now, so we have to lock and check the fault state: a latched
+   * fault, one still pending in its tasklet (an edge taken while bottom
+   * halves were off, as they are under this lock), or a fault line that
+   * reads asserted now and is not ignored. A fault that occurs after this
+   * check stops the run from its tasklet once the lock is released. A
+   * stop request that landed since the claim (a disable dropped the rail,
+   * a halt, a stop, the dead-man close) is refused the same way: a run
+   * committed over it would play FIRE bits at one spot on a dead rail, or
+   * run after its stop was answered. So is an engine whose state another
+   * caller's failed transfer made unknown in that window
+   * (cnc_engine_note). The rules are cnc_start_faulted and
+   * cnc_run_commit_errno (cnc_backtrack.h). */
+  spin_lock_bh(&self->status_lock);
+  faulted = cnc_start_faulted(self->status.triggered_faults, (u32)self->pending_faults,
+                              _cnc_live_faults(self), self->ignored_faults);
+  ret = cnc_run_commit_errno(faulted, cnc_start_stopped(&self->start, stop_gen),
+                             self->status.state, self->status.engine_unknown);
+  if (ret == -EPERM && self->status.triggered_faults) {
+    dev_err(self->dev, "attempt to start in fault state");
+  } else if (ret == -EPERM && faulted) {
+    dev_err(self->dev, "run refused: a stepper fault is pending or its line reads asserted");
+  } else if (ret == -EPERM) {
+    dev_err(self->dev, "run refused: the driver was stopped while starting");
+  } else if (!ret) {
+    /* The waypoint action is only meaningful when a waypoint is
+     * actually armed (num_steps > 0): scratch7 == 0 never fires. */
+    bool waypoint_armed = (num_steps > 0);
+    self->status.state = STATE_RUNNING;
+    self->status.waypoint_armed = waypoint_armed;
+    self->status.decel_on_interrupt = opts.decelerate && waypoint_armed;
+    self->status.running_backward = opts.backward;
+
+    /* _driver_stop parks the FIRE line Hi-Z at every stop; if the
+     * latch is unlocked (no holder, and the line reads low), restore
+     * SDMA drive for this run now, while the script is idle: the
+     * restore writes the whole GPIO data register from gpiolib's
+     * shadow, which must never land while the script is mid-byte. A
+     * resume's laser-off lead is the script's inhibit mask, set
+     * above. */
+    if (latch_run_fire_drive(self->latch_holders,
+                             gpio_get_value(self->gpios[PIN_LASER_LATCH_RESET]))) {
+      gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
+    }
+
+    cnc_notify_state_changed(self);
+
+    dev_dbg(self->dev, "starting cut...");
+    beam_detect_latch_reset(self);
+    toggle_charge_pump(self); /* pulse once to prime charge pump before cut start */
+    hrtimer_start(&self->charge_pump_timer, charge_pump_interval_ktime, HRTIMER_MODE_REL_SOFT);
+    /* Enable timer events */
+    sdma_event_enable(self->sdmac, epit_sdma_event(self->epit));
+
+    /* Start generating periodic events */
+    /* If not accelerating, start at full speed */
+    if (!opts.accelerate) {
+      epit_start_hz(self->epit, self->step_freq);
+    } else {
+      epit_start_hz(self->epit, RAMP_MIN_STEP_FREQUENCY);
+      _cnc_accel_start(self);
+    }
+
+    /* Set a nonzero priority to start the script */
+    sdma_set_channel_priority(self->sdmac, 6);
+    dev_dbg(self->dev, "started.");
+  }
+  spin_unlock_bh(&self->status_lock);
+  mutex_unlock(&self->pulsebuf_lock);
+
+  if (ret && !was_powered) {
+    stepper_power_off(self); /* undo the speculative power-on */
+  }
+  return ret;
+}
 
 /**
  * Used for run, backtrack, and resume.
@@ -659,230 +900,40 @@ struct cnc_run_options {
  * Running: do nothing
  * Disabled: enable the steppers and start cutting
  * Fault: do nothing (error state must be explicitly cleared)
+ *
+ * A start first takes the claim (cnc_start_claim), under status_lock and
+ * before anything about the run changes: while one start holds it, a
+ * second is refused with -EPERM, and the step frequency and ramp rate stay
+ * put. The claim records the stop generation, so a stop request that
+ * lands while the start runs refuses its commit. The claim is given back
+ * once the start is over, committed or refused.
  */
 static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
 {
-  int ret = 0;
-  bool need_to_start = false;
+  int ret;
+  unsigned int stop_gen = 0;
+
   spin_lock_bh(&self->status_lock);
-  switch (self->status.state) {
-    case STATE_RUNNING:
-      ret = -EPERM;
-      break;
-
-    case STATE_FAULT:
-    default:
+  ret = cnc_start_claim(&self->start, self->status.state, &stop_gen);
+  /* A run already in flight is refused with nothing logged. */
+  if (ret && self->status.state != STATE_RUNNING) {
+    if (self->start.claimed) {
+      dev_err(self->dev, "run refused: another run start is in progress");
+    } else {
       dev_err(self->dev, "cannot start in fault state");
-      ret = -EPERM;
-      break;
-
-    case STATE_DISABLED:
-    case STATE_IDLE:
-      /* A resume's laser-off lead must outlast its acceleration at the
-       * step frequency and ramp in force (cnc_ramp.h): a lead that ends
-       * inside the ramp plays the job's FIRE bytes below the commanded
-       * speed, from 900 Hz up. Refused before anything about the run
-       * changes. */
-      if (opts.accelerate && !opts.backward) {
-        ret = cnc_resume_lead_errno(opts.num_steps, self->step_freq,
-                                    self->ramp_step_freq_delta);
-        if (ret) {
-          dev_err(self->dev, "resume refused: a lead of %u bytes ends inside "
-                  "the %u-byte acceleration to %u Hz", (unsigned)opts.num_steps,
-                  cnc_ramp_accel_bytes(self->step_freq, self->ramp_step_freq_delta),
-                  self->step_freq);
-          break;
-        }
-      }
-      /* defer loading until we're out of atomic context */
-      need_to_start = true;
-      break;
+    }
   }
   spin_unlock_bh(&self->status_lock);
-
-  if (need_to_start) {
-    uint32_t regs[3];
-    u32 laser_inhibit;
-    uint32_t num_steps = opts.num_steps;
-    bool was_powered;
-    /* Every stop bumps this; the commit below refuses if it moved. */
-    unsigned int stop_gen = READ_ONCE(self->stop_generation);
-
-    /* Ensure there is enough data enqueued. (may sleep) A run request on an
-     * empty ring is refused with -ENODATA, which is the answer: a live feeder
-     * whose run was refused while the engine still played a tail keeps the
-     * request and makes it again once the engine is idle, and by then the
-     * engine has usually played the bytes as a continuation of that tail.
-     * That happens at most job ends, so the refusal logs at debug level.
-     * A head sync that fails is refused with -EIO instead, never as an
-     * empty ring: the feeder takes -ENODATA at idle for bytes it already
-     * played. The sync logs the fetch's error (cnc_buffer_sync_head). */
-    ret = cnc_buffer_run_gate(self);
-    if (ret) {
-      if (ret == -ENODATA) {
-        dev_dbg(self->dev, "run requested with no data enqueued");
-      }
-      return ret;
-    }
-
-    /* Ensure the SDMA program RAM is intact before starting. (may sleep) */
-    ret = verify_sdma_script(self);
-    if (ret) {
-      return ret;
-    }
-
-    /* The backtrack check, the scratch-register snapshot, and the state
-     * commit below must be consistent against a concurrent writer or
-     * clear on the shared (inheritable) fd. */
-    mutex_lock(&self->pulsebuf_lock);
-
-    /* A backward run may only walk over data that is played, genuine and
-     * still resident. Refuse a longer request rather than quietly running
-     * a shorter one: the caller sizes its laser-on lead to the distance it
-     * asked for, so a silent shortfall puts the beam back on ahead of the
-     * pause point and leaves an unburned length in the cut. */
-    if (opts.backward) {
-      uint32_t max_steps = cnc_buffer_max_backtrack_length(self);
-      if (num_steps > max_steps) {
-        dev_err(self->dev, "backtrack of %u steps refused; %u retained",
-                num_steps, max_steps);
-        mutex_unlock(&self->pulsebuf_lock);
-        return -EPERM;
-      }
-    }
-
-    /* Set direction and interrupt point. */
-    /* If processing backward, set scratch5 to ensure the DMA engine doesn't */
-    /* go past the oldest data byte. Wraparound in subtraction is OK. */
-    regs[0] /* scratch5 */ =
-     (!opts.backward) ? self->pulsebuf_fifo.kfifo.in
-                      : cnc_buffer_backtrack_dead_stop(self);
-      /* Note when running backward: it would be incorrect to set scratch5 */
-      /* to (self->pulsebuf_fifo.kfifo.in-num_steps). When head == tail, */
-      /* the DMA engine will come to a dead stop. But when backtracking we */
-      /* want to *decelerate* after num_steps, and only come to a dead stop */
-      /* if we run out of room to backtrack. The dead stop is the oldest */
-      /* byte that is still genuine job data: the start of the job while it */
-      /* fits the ring, one ring back once a live feed has wrapped it. */
-    regs[1] /* scratch6 */ = (!opts.backward) ? 0x00000001 : 0xFFFFFFFF;
-    regs[2] /* scratch7 */ = num_steps;
-
-    ret = cnc_engine_note(self, sdma_set_regs(self->sdmac, regs, scratch5, sizeof(regs)),
-                          CNC_XFER_CHANGES_RING);
-    if (ret) {
-      dev_err(self->dev, "failed to set channel context");
-      mutex_unlock(&self->pulsebuf_lock);
-      return ret;
-    }
-    /* The resume lead: an accelerating forward run plays laser-less until
-     * its waypoint, and the script owns that. It masks the laser bits out
-     * of every GPIO word it writes until the waypoint byte clears the
-     * mask, so the host never touches the GPIO data register while the
-     * script runs (a host write goes through gpiolib's shadow of the
-     * register and would clobber the script's direction and step bits
-     * mid-byte). A resume with no waypoint stays laser-less for the whole
-     * run. Written on every run, so a ramp stopped short of its waypoint
-     * leaves nothing behind for the next one. */
-    laser_inhibit = (opts.accelerate && !opts.backward) ? laser_inhibit_bits(self) : 0;
-    ret = cnc_engine_note(self, sdma_set_reg(self->sdmac, &laser_inhibit, SDMA_CTX_LASER_INHIBIT),
-                          CNC_XFER_CHANGES_RING);
-    if (ret) {
-      dev_err(self->dev, "failed to set the laser inhibit");
-      mutex_unlock(&self->pulsebuf_lock);
-      return ret;
-    }
-    /* The end-of-data mailbox starts clear; the script sets it once the
-     * data runs out, before it signals. */
-    WRITE_ONCE(*self->sdma_mailbox, 0);
-
-    /* Power the steppers and reset the laser PWM duty BEFORE taking the
-     * status lock: regulator and PWM operations may sleep (regulator rdev
-     * mutex; pwm_apply_might_sleep() on pwm-imx27), so they must never run
-     * under spin_lock_bh. The fault check below still gates the actual run
-     * start; if a fault raced in, we compensate by powering back off,
-     * but only if the steppers were off when we entered. */
-    was_powered = (regulator_is_enabled(self->supply_40v) > 0);
-    stepper_power_on_unchecked(self);
-    if (!opts.preserve_power) {
-      io_pwm_set_duty_cycle(&self->laser_pwm, LASER_PWM_IDLE_DUTY);
-    }
-
-    /* The interlock line from the switch device's own state, now: the
-     * run does not start on a reading that events alone kept. */
-    cnc_interlock_poll(&self->interlock);
-
-    /* We could have transitioned to FAULT between the start of the function
-     * and now, so we have to lock and check the fault state. If a fault
-     * occurs during the execution of this block, we'll get a callback
-     * immediately after we release the lock, which will transition the
-     * driver to the FAULT state. A stop that landed in the same window (a
-     * disable dropped the rail, a halt) is refused the same way: a run
-     * committed over it would play FIRE bits at one spot on a dead rail.
-     * So is an engine whose state another caller's failed transfer made
-     * unknown in that window (cnc_engine_note). The rule is
-     * cnc_run_commit_errno (cnc_backtrack.h). */
-    spin_lock_bh(&self->status_lock);
-    ret = cnc_run_commit_errno(self->status.triggered_faults != 0,
-                               self->stop_generation != stop_gen,
-                               self->status.state, self->status.engine_unknown);
-    if (ret == -EPERM && !self->status.triggered_faults) {
-      dev_err(self->dev, "run refused: the driver was stopped while starting");
-    } else if (!ret) {
-      /* The waypoint action is only meaningful when a waypoint is
-       * actually armed (num_steps > 0): scratch7 == 0 never fires. */
-      bool waypoint_armed = (num_steps > 0);
-      self->status.state = STATE_RUNNING;
-      self->status.waypoint_armed = waypoint_armed;
-      self->status.decel_on_interrupt = opts.decelerate && waypoint_armed;
-      self->status.running_backward = opts.backward;
-
-      /* _driver_stop parks the FIRE line Hi-Z at every stop; if the
-       * latch is unlocked (no holder, and the line reads low), restore
-       * SDMA drive for this run now, while the script is idle: the
-       * restore writes the whole GPIO data register from gpiolib's
-       * shadow, which must never land while the script is mid-byte. A
-       * resume's laser-off lead is the script's inhibit mask, set
-       * above. */
-      if (latch_run_fire_drive(self->latch_holders,
-                               gpio_get_value(self->gpios[PIN_LASER_LATCH_RESET]))) {
-        gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
-      }
-
-      cnc_notify_state_changed(self);
-
-      dev_dbg(self->dev, "starting cut...");
-      beam_detect_latch_reset(self);
-      toggle_charge_pump(self); /* pulse once to prime charge pump before cut start */
-      hrtimer_start(&self->charge_pump_timer, charge_pump_interval_ktime, HRTIMER_MODE_REL_SOFT);
-      /* Enable timer events */
-      sdma_event_enable(self->sdmac, epit_sdma_event(self->epit));
-
-      /* Start generating periodic events */
-      /* If not accelerating, start at full speed */
-      if (!opts.accelerate) {
-        epit_start_hz(self->epit, self->step_freq);
-      } else {
-        epit_start_hz(self->epit, RAMP_MIN_STEP_FREQUENCY);
-        _cnc_accel_start(self);
-      }
-
-      /* Set a nonzero priority to start the script */
-      sdma_set_channel_priority(self->sdmac, 6);
-      dev_dbg(self->dev, "started.");
-    }
-    spin_unlock_bh(&self->status_lock);
-    mutex_unlock(&self->pulsebuf_lock);
-
-    if (ret) {
-      if (ret == -EPERM) {
-        dev_err(self->dev, "attempt to start in fault state");
-      }
-      if (!was_powered) {
-        stepper_power_off(self); /* undo the speculative power-on */
-      }
-    }
+  if (ret) {
+    return ret;
   }
 
+  /* defer loading until we're out of atomic context */
+  ret = cnc_run_claimed(self, opts, stop_gen);
+
+  spin_lock_bh(&self->status_lock);
+  cnc_start_release(&self->start);
+  spin_unlock_bh(&self->status_lock);
   return ret;
 }
 
@@ -943,11 +994,13 @@ int cnc_resume(struct cnc *self, uint32_t laser_delay_steps)
  * Disabled: do nothing (remain in disabled state)
  * Underrun: acknowledge; return to idle (feeder must re-home before trusting position)
  * Fault: do nothing (return error)
+ * In every state: a run start in flight is refused at its commit.
  */
 int cnc_stop(struct cnc *self)
 {
   int ret = 0;
   spin_lock_bh(&self->status_lock);
+  cnc_start_stop(&self->start);
 
   switch (self->status.state) {
     case STATE_IDLE:
@@ -982,11 +1035,13 @@ int cnc_stop(struct cnc *self)
  * Running: stop cut instantly (no deceleration; may lose steps at speed)
  * Disabled: do nothing (remain in disabled state)
  * Fault: do nothing (return error)
+ * In every state: a run start in flight is refused at its commit.
  */
 int cnc_halt(struct cnc *self)
 {
   int ret = 0;
   spin_lock_bh(&self->status_lock);
+  cnc_start_stop(&self->start);
 
   switch (self->status.state) {
     case STATE_IDLE:
@@ -1015,12 +1070,14 @@ int cnc_halt(struct cnc *self)
  * Underrun: stop everything and power off steppers
  * Disabled: do nothing
  * Fault: do nothing
+ * In every state: a run start in flight is refused at its commit.
  */
 int cnc_disable(struct cnc *self)
 {
   int ret = 0;
   bool powered_down = false;
   spin_lock_bh(&self->status_lock);
+  cnc_start_stop(&self->start);
   switch (self->status.state) {
     case STATE_IDLE:
     case STATE_RUNNING:
@@ -1056,18 +1113,13 @@ int cnc_enable(struct cnc *self)
 {
   int ret = 0;
   bool need_power_on = false;
-  int i;
-  unsigned long live_faults = 0;
+  u32 live_faults;
 
   spin_lock_bh(&self->status_lock);
   /* Live fault-line snapshot (active low) for the recovery gate below,
    * taken under the lock (the reads do not sleep): an edge between the
    * snapshot and the clear would otherwise be consumed and lost. */
-  for (i = 0; i < NUM_STEPPER_FAULT_SIGNALS; i++) {
-    if (gpio_get_value(self->gpios[stepper_fault_gpios[i]]) == 0) {
-      live_faults |= (1 << i);
-    }
-  }
+  live_faults = _cnc_live_faults(self);
   switch (self->status.state) {
     case STATE_DISABLED:
       if (self->status.triggered_faults & fatal_fault_conditions) {
@@ -1895,7 +1947,15 @@ int cnc_probe(struct platform_device *pdev)
   if (ret) {
     goto failed_pwm_init;
   }
-  io_pwm_set_duty_cycle(&self->laser_pwm, LASER_PWM_IDLE_DUTY);
+  /* The sample register, which every plain run start resets to the idle
+   * sample itself (cnc_run_claimed); io_init_pwms left the PWM enabled,
+   * and it idles there from here on. */
+  ret = io_pwm_map_sample(&pdev->dev, &self->laser_pwm);
+  if (ret) {
+    dev_err(&pdev->dev, "cannot map the laser PWM sample register: %d", ret);
+    goto failed_pwm_map;
+  }
+  io_pwm_write_sample(&self->laser_pwm, LASER_PWM_IDLE_SAMPLE);
 
   /* Set up timer */
   epit_np = of_parse_phandle(pdev->dev.of_node, "timer", 0);
@@ -2092,6 +2152,7 @@ failed_sdma_init:
   }
   epit_stop(self->epit);
 failed_epit_init:
+failed_pwm_map:
   io_release_pwms(&self->laser_pwm, 1);
 failed_pwm_init:
   io_release_gpios(self->gpios, NUM_GPIO_PINS);

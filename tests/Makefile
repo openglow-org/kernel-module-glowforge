@@ -22,7 +22,7 @@ all: $(TESTS)
 interlock_test: interlock_test.c ../src/cnc_interlock.c ../src/cnc_interlock.h
 	$(CC) $(CFLAGS) -o $@ interlock_test.c ../src/cnc_interlock.c
 
-backtrack_test: backtrack_test.c ../src/cnc_backtrack.h ../src/uapi/glowforge.h
+backtrack_test: backtrack_test.c ../src/cnc_backtrack.h ../src/cnc_ramp.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ backtrack_test.c
 
 ramp_test: ramp_test.c ../src/cnc_ramp.h
@@ -32,7 +32,7 @@ ramp_test: ramp_test.c ../src/cnc_ramp.h
 sdma.asm.h: ../asm/sdma.asm ../tools/sdma_asm.pl ../tools/mx51_sdma_set.pm
 	PERL5LIB=../tools perl ../tools/sdma_asm.pl ../asm/sdma.asm > $@
 
-sdma_script_test: sdma_script_test.c sdma.asm.h
+sdma_script_test: sdma_script_test.c sdma.asm.h ../src/cnc_backtrack.h ../src/cnc_ramp.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ sdma_script_test.c
 
 pic_stats_test: pic_stats_test.c ../src/pic_stats.c ../src/pic_stats.h ../src/pic_sampler_policy.h \
@@ -65,11 +65,14 @@ feed_test: feed_test.c ../src/cnc_feed.h ../src/uapi/glowforge.h
 
 # channel0_lint.pl: every channel-0 transfer in src/cnc*.c reaches
 # cnc_engine_note with its call site's kind. pic_bus_lint.pl: the PIC
-# driver reaches its bus only through src/pic_bus.h's rules.
+# driver reaches its bus only through src/pic_bus.h's rules. start_lint.pl:
+# the run start's claim, the stops that refuse it and the zero idle laser
+# sample are where their rules need them.
 check: all
 	@set -e; for t in $(TESTS); do ./$$t; done
 	@perl channel0_lint.pl ../src
 	@perl pic_bus_lint.pl ../src
+	@perl start_lint.pl ../src
 
 clean:
 	rm -f $(TESTS) sdma.asm.h

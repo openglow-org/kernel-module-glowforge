@@ -249,10 +249,11 @@ size_t cnc_buffer_get_free_space(struct cnc *self)
 /* may sleep */
 uint32_t cnc_buffer_max_backtrack_length(struct cnc *self)
 {
-  /* Bytes that are played, genuine and still resident, less the tail the
-   * controlled deceleration plays out past the waypoint. The gap the writer
-   * leaves puts a floor under this, so a live feed keeps a pause's worth of
-   * history without the feeder having to arrange one (cnc_backtrack.h). */
+  /* Bytes back to the dead stop, which are played, genuine and still
+   * resident, less the tail the controlled deceleration plays out past the
+   * waypoint. The gap the writer leaves puts a floor under this, so a live
+   * feed keeps a pause's worth of history without the feeder having to
+   * arrange one (cnc_backtrack.h). */
   uint32_t unplayed;
   /* A failed head fetch must not answer from a stale play position: report
    * no history, which refuses the backward run. */
@@ -271,9 +272,11 @@ uint32_t cnc_buffer_max_backtrack_length(struct cnc *self)
 uint32_t cnc_buffer_backtrack_dead_stop(struct cnc *self)
 {
   /* Where a backward run must come to a dead stop: the oldest byte behind
-   * the write index that is still genuine job data. Under the preload model
-   * that is the first byte of the job; once the ring has wrapped under a
-   * live feed it is one ring back, and anything older is overwritten. */
+   * the write index that is still genuine job data, which the run plays
+   * last. Under the preload model that is the first byte of the job; once
+   * the ring has wrapped under a live feed it is one byte less than a ring
+   * back, so the dead stop never masks to the write index
+   * (cnc_backtrack_span). */
   return self->pulsebuf_fifo.kfifo.in
        - cnc_backtrack_span(kfifo_size(&self->pulsebuf_fifo),
                             self->pulsebuf_total_bytes);

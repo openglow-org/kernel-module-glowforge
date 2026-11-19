@@ -97,6 +97,7 @@ struct pwm_channel {
   struct pwm_device *pwmdev;
   u32 period; /* in nanoseconds */
   u16 duty_fraction; /* 0=0%, 65535=100% */
+  void __iomem *sample_reg; /* the sample register, once io_pwm_map_sample maps it */
 };
 
 
@@ -224,6 +225,34 @@ void io_release_pwms(struct pwm_channel *pwm_channels, size_t npwms);
  * register. (i.MX6-specific)
  */
 u32 io_pwm_sample_register_address(struct pwm_channel *pwm_channel);
+
+/**
+ * Maps the PWM channel's sample register (io_pwm_sample_register_address)
+ * for io_pwm_write_sample. Device-managed: the mapping goes with @dev's
+ * resources.
+ *
+ * @return 0, -ENODEV with no PWM, or -ENOMEM if the mapping fails
+ */
+int io_pwm_map_sample(struct device *dev, struct pwm_channel *pwm_channel);
+
+/**
+ * Writes @sample into the PWM channel's sample register itself, the way the
+ * SDMA script's power bytes do. The PWM framework keeps the duty it last
+ * applied and skips a request for that same duty, so once the script has
+ * written the register, a framework request for the cached duty never
+ * reaches it; this write always does. The channel must be mapped
+ * (io_pwm_map_sample) and enabled (io_init_pwms enables it). Does not
+ * sleep.
+ *
+ * It does not take the PWM driver's ERR051198 workaround: a lower sample
+ * written while the FIFO is empty can leave the output high to the end of
+ * the current carrier period. The run start's write of zero is dark all
+ * the same: the FIFO is empty, because the script, the register's only
+ * other writer, has been parked since the last run ended; and FIRE is not
+ * driven high (it is high impedance, or low) until the script plays the
+ * run's first FIRE byte, which comes after the stream's own power byte.
+ */
+void io_pwm_write_sample(struct pwm_channel *pwm_channel, u32 sample);
 
 /**
  * Converts a frequency in hertz to a period in nanoseconds.

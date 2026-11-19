@@ -19,7 +19,17 @@
  *     byte and the backward runs, resumes and plain runs that follow them;
  *     no word carries a stopped run's laser bits into the next run;
  *   - a power byte at a run's first tick is applied, whatever the stopped
- *     run's last tick did (two power bytes in a row there included).
+ *     run's last tick did (two power bytes in a row there included);
+ *   - a backward run plays, inverted, exactly the bytes the forward run
+ *     played, newest first, never the unplayed byte at the head, across the
+ *     ring's start on a ring a live feed has wrapped, down to and including
+ *     the byte at the module's dead stop (cnc_backtrack_span), and never a
+ *     slot behind the job's first byte; the next forward run plays on from
+ *     the head it leaves, which never reads as empty;
+ *   - over a stream with a power byte before every step byte, a backward
+ *     run asked for the longest run the module allows stops inside its
+ *     history after the deceleration and two intervals of latency
+ *     (cnc_backtrack_decel_steps counts two bytes a tick).
  *
  * The model covers the instructions the script uses. An instruction or a
  * functional-unit access it does not model, or a branch on a flag no
@@ -33,6 +43,8 @@
  * the Free Software Foundation; either version 2 of the License, or
  * (at your option) any later version.
  */
+#include "cnc_backtrack.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,6 +81,8 @@ static int failures = 0;
 #define W_MOTOR_LOCK 18
 #define W_INHIBIT    20
 #define W_MAILBOX    21
+#define W_X          24              /* scratch0: the X step counter */
+#define W_Z          26              /* scratch2: the Z step counter */
 #define W_HEAD       28              /* scratch4 */
 #define W_TAIL       29              /* scratch5 */
 #define W_DIR        30              /* scratch6 */
@@ -76,9 +90,11 @@ static int failures = 0;
 
 #define LASER_BITS   ((1u << 30) | (1u << 31))
 
-/* The pulse byte: bit 7 a power level, else bit 4 FIRE, bit 0 X step. */
+/* The pulse byte: bit 7 a power level, else bit 4 FIRE, bit 0 X step, bit 1
+ * X direction (set: the counter counts down). */
 #define FIRE_X       0x11u
 #define DARK_X       0x01u
+#define DARK_X_BACK  0x03u
 #define POWER(d)     (0x80u | (d))
 
 enum flag { T_FALSE, T_TRUE, T_UNSET };
@@ -451,10 +467,183 @@ static void test_a_runs_first_power_byte_is_applied_after_a_stop(void)
   CHECK(!c->fault);
 }
 
+/* A byte of the patterned stream: an X step forward (DARK_X), back
+ * (DARK_X_BACK) or none (0x00), from a fixed LCG, so that the step counter
+ * after a run tells exactly which bytes it played. */
+static uint8_t pattern_byte(uint32_t i)
+{
+  switch (((i * 1103515245u + 12345u) >> 16) % 3u) {
+    case 0: return DARK_X;
+    case 1: return DARK_X_BACK;
+    default: return 0x00u;
+  }
+}
+
+/* The net X step of bytes [from, to). */
+static int32_t net_x(const uint8_t *bytes, uint32_t from, uint32_t to)
+{
+  int32_t x = 0;
+  for (uint32_t i = from; i < to; i++) {
+    if (bytes[i] & 0x01u) {
+      x += (bytes[i] & 0x02u) ? -1 : 1;
+    }
+  }
+  return x;
+}
+
+/*
+ * A live feed that has wrapped the ring (300 bytes through 256), its head at
+ * 290. A backward run of 60 bytes crosses the ring's start and plays exactly
+ * bytes 289 down to 230, never the unplayed byte at the head. On from there
+ * it plays down to and including the byte at the module's dead stop
+ * (cnc_backtrack_span) and stops on it. The forward run after it plays
+ * everything from there to the write index: the counter ends at the whole
+ * stream's net, and the head never masked to the tail.
+ */
+static void test_a_backward_run_retraces_the_bytes_played_across_the_ring_start(void)
+{
+  struct core *c = &core;
+  uint8_t bytes[300];
+  uint32_t in = 0, dead;
+  int32_t x;
+
+  for (uint32_t i = 0; i < sizeof(bytes); i++) {
+    bytes[i] = pattern_byte(i);
+  }
+  probe(c);
+  enqueue(c, &in, bytes, 200);
+  start_run(c, in, false, 0, false);
+  ticks(c, 200);
+  enqueue(c, &in, bytes + 200, 100);                 /* 300 bytes: wrapped */
+  start_run(c, in, false, 0, false);
+  ticks(c, 90);
+  x = net_x(bytes, 0, 290);
+  CHECK(c->mem[CTX + W_HEAD] == 290u && (int32_t)c->mem[CTX + W_X] == x);
+
+  /* Every byte enqueued is this job's, so the total is the write index. */
+  dead = in - cnc_backtrack_span(RING_SIZE, in);
+  start_run(c, dead, true, 0, false);
+  ticks(c, 60);
+  CHECK(c->mem[CTX + W_HEAD] == 230u);
+  CHECK((int32_t)c->mem[CTX + W_X] == x - net_x(bytes, 230, 290));
+  ticks(c, 300);                                     /* to the dead stop, then parked */
+  CHECK(c->mem[CTX + W_HEAD] == dead);
+  CHECK((int32_t)c->mem[CTX + W_X] == x - net_x(bytes, dead, 290));
+
+  start_run(c, in, false, 0, false);
+  ticks(c, 1u + (in - dead));                        /* the restart's empty tick, then the ring */
+  CHECK(c->mem[CTX + W_HEAD] == in);
+  CHECK((int32_t)c->mem[CTX + W_X] == net_x(bytes, 0, 300));
+  CHECK(!c->fault);
+}
+
+/*
+ * A preloaded job, the ring's other slots never written (0x7f there: every
+ * step and direction bit). A backward run to the dead stop, the job's first
+ * byte, plays down to and including it and reads no slot behind it: the
+ * counters come back to zero, with no Z step taken from an unwritten slot.
+ */
+static void test_a_backward_run_to_the_job_start_reads_nothing_unwritten(void)
+{
+  struct core *c = &core;
+  uint8_t bytes[100];
+  uint32_t in = 0;
+
+  for (uint32_t i = 0; i < sizeof(bytes); i++) {
+    bytes[i] = pattern_byte(i + 7u);
+  }
+  probe(c);
+  memset(c->ring, 0x7f, sizeof(c->ring));
+  enqueue(c, &in, bytes, sizeof(bytes));
+  start_run(c, in, false, 0, false);
+  ticks(c, 40);
+  CHECK((int32_t)c->mem[CTX + W_X] == net_x(bytes, 0, 40));
+
+  start_run(c, in - cnc_backtrack_span(RING_SIZE, in), true, 0, false);
+  ticks(c, 60);                                      /* to the dead stop, then parked */
+  CHECK(c->mem[CTX + W_HEAD] == 0u);
+  CHECK(c->mem[CTX + W_X] == 0u && c->mem[CTX + W_Z] == 0u);
+  CHECK(!c->fault);
+}
+
+/* The module's slowest step frequency and ramp rate: a deceleration short
+ * enough for the model's ring. */
+#define SLOW_HZ      1000u
+#define SLOW_RAMP    10000u
+
+/* Ticks a deceleration from @freq at @ramp_rate (Hz/s) plays as the ramp
+ * timer plays it (one 10 ms interval at @freq, then down by the update to
+ * the 900 Hz floor, the floor's interval included), each interval counted
+ * whole, and two more intervals at @freq for the waypoint's tasklet and the
+ * ramp updates coming late. */
+static unsigned decel_ticks(uint32_t freq, uint32_t ramp_rate)
+{
+  uint32_t delta = ramp_rate / 100u;
+  uint32_t f = freq;
+  unsigned t = 2u * ((freq + 99u) / 100u);
+
+  for (;;) {
+    t += (f + 99u) / 100u;
+    if (f <= 900u) {
+      return t;
+    }
+    f = (f > 900u + delta) ? f - delta : 900u;
+  }
+}
+
+/*
+ * A stream with a power byte before every step byte (no two power bytes in
+ * a row). A backward run takes each power byte in the same tick as the step
+ * byte behind it: two bytes a tick, and a waypoint on a power byte takes
+ * one more byte in its own tick. Asked for the longest run the module
+ * allows at its slowest step frequency and ramp (cnc_backtrack_max_steps
+ * with cnc_backtrack_decel_steps), and for one byte less, so the waypoint
+ * falls on a step byte once and on a power byte once, and then played on
+ * for the deceleration's ticks and two intervals of latency, it stops
+ * inside its history: it never reaches the dead stop, and no end of data
+ * is signaled.
+ */
+static void test_a_backward_run_over_power_bytes_stops_inside_its_history(void)
+{
+  struct core *c = &core;
+  uint8_t prog[200];
+  uint32_t in, out, max, k, n;
+  unsigned i;
+
+  for (i = 0; i < sizeof(prog); i += 2) {
+    prog[i] = POWER(i % 100u);
+    prog[i + 1] = DARK_X;
+  }
+  for (k = 0; k < 2u; k++) {
+    probe(c);
+    in = 0;
+    enqueue(c, &in, prog, sizeof(prog));
+    start_run(c, in, false, 0, false);
+    ticks(c, 80);                                    /* two bytes a tick */
+    out = c->mem[CTX + W_HEAD];
+    CHECK(out == 160u);
+
+    max = cnc_backtrack_max_steps(RING_SIZE, in - out, in,
+                                  cnc_backtrack_decel_steps(SLOW_HZ, SLOW_RAMP));
+    CHECK(max > 1u);
+    start_run(c, in - cnc_backtrack_span(RING_SIZE, in), true, max - k, false);
+    n = c->notifies;
+    for (i = 0; i < 500u && c->notifies == n; i++) {
+      ticks(c, 1);                                   /* to the waypoint */
+    }
+    ticks(c, decel_ticks(SLOW_HZ, SLOW_RAMP));
+    CHECK(c->mailbox == 0u && c->mem[CTX + W_DIR] != 0u);
+    CHECK(!c->fault);
+  }
+}
+
 int main(void)
 {
   test_every_word_carries_its_own_bytes_laser_state();
   test_a_runs_first_power_byte_is_applied_after_a_stop();
+  test_a_backward_run_retraces_the_bytes_played_across_the_ring_start();
+  test_a_backward_run_to_the_job_start_reads_nothing_unwritten();
+  test_a_backward_run_over_power_bytes_stops_inside_its_history();
 
   if (failures) {
     fprintf(stderr, "sdma_script_test: %d check(s) failed\n", failures);

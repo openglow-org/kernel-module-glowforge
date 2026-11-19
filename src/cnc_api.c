@@ -63,14 +63,20 @@ static int pulsedev_close(struct inode *inode, struct file *filp)
   dev_info(dev, PULSE_DEVICE_PATH " closed, driver state is '%s', dms is %s",
     cnc_string_for_state(st),
     (self->deadman_switch_active) ? "active" : "inactive");
-  if (self->deadman_switch_active && st == STATE_RUNNING) {
-    dev_warn(dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
+  if (self->deadman_switch_active) {
+    if (st == STATE_RUNNING) {
+      dev_warn(dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
+    }
     /* Halt, not disable: dropping the 40 V rail is exactly the fast
      * off/on bounce that can wedge the stepper drivers, and crash
      * recovery must not be left in the state most likely to need the
-     * rail-off ladder. The latch relock below covers the beam. */
+     * rail-off ladder. The latch relock below covers the beam. The halt
+     * is a stop request in every state: a run start in flight on another
+     * path (a sysfs write) is refused at its commit. */
     cnc_halt(self);
-    dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
+    if (st == STATE_RUNNING) {
+      dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
+    }
   }
   cnc_laser_latch_close(self); /* every holder locks on the final close */
   clear_bit(0, &self->pulsedev_in_use);

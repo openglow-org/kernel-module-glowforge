@@ -11,10 +11,20 @@ jobs:
   # only the host compiler and the Linux UAPI headers.
   host-tests:
     runs-on: ubuntu-latest
+    # A test that loops (a ramp with no update never reaches its end) fails
+    # here in minutes, not at the runner's six-hour default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Build and run
         run: make -C tests check
+      # The same tests at -O0 under the undefined-behavior sanitizer: a
+      # division by zero or an overflow that -O2 folds away fails here. The
+      # environment's CFLAGS keep the Makefile's own flags (it appends them).
+      - name: Build and run at -O0 under UBSan
+        run: |
+          make -C tests clean
+          CFLAGS="-O0 -g -fsanitize=undefined -fno-sanitize-recover=undefined" make -C tests check
 
   # Cross-compile the module against the same kernel the image ships:
   # linux-fslc 6.12 with the Glowforge BSP overlay (EPIT/SDMA API

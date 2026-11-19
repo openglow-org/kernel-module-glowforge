@@ -61,11 +61,18 @@ struct cnc;
  *         failed since the last data clear that landed; cnc_engine_note)
  *         or its play position is unreadable,
  *         -EPERM if the driver is in neither the IDLE nor the DISABLED
- *         state (from DISABLED the start powers the steppers on), or if
- *         a stop or a fault occurs while the start runs,
+ *         state (from DISABLED the start powers the steppers on), if
+ *         another run start holds the claim (cnc_start_claim, nothing
+ *         about the run changes), if a stop request lands while the start
+ *         runs, or if a stepper fault is latched or pending, or a fault
+ *         line that is not ignored reads asserted, at the commit
+ *         (cnc_start_faulted),
  *         -ETIMEDOUT if a channel-0 transfer times out at the script
  *         check or reload, or at a context load (the SDMA driver's
  *         error, returned as is).
+ *
+ * Every run started this way resets the laser PWM to zero duty in the
+ * register itself, before the run commits.
  *
  * @note No operation is performed if the driver is already running.
  */
@@ -87,7 +94,8 @@ int cnc_engine_note(struct cnc *self, int ret, enum cnc_xfer kind);
 
 /**
  * Begins a controlled deceleration. At the end of the deceleration period,
- * the SDMA script is stopped and the idle state is entered.
+ * the SDMA script is stopped and the idle state is entered. In every state
+ * it moves the stop generation, so a run start in flight is refused.
  *
  * @return 0 on success
  *         -EPERM if the driver is in the fault state.
@@ -97,7 +105,8 @@ int cnc_stop(struct cnc *self);
 /**
  * Immediately stops the SDMA script and returns to the idle state.
  * This will likely cause the motors to miss steps if they are running at
- * high speeds.
+ * high speeds. In every state it moves the stop generation, so a run start
+ * in flight is refused.
  *
  * @return 0 on success
  *         -EPERM if the driver is in the fault state.
@@ -112,8 +121,8 @@ int cnc_halt(struct cnc *self);
  * @return          0 on success
  *                  -EPERM if the driver is in neither the IDLE nor the
  *                  DISABLED state (from DISABLED the start powers the
- *                  steppers on), if a stop or a fault occurs while the
- *                  start runs, or if num_steps exceeds what the ring
+ *                  steppers on), on the refusals of cnc_run (another
+ *                  start, a stop, a fault), or if num_steps exceeds what the ring
  *                  still holds played and genuine (max_backtrack): a
  *                  request is refused rather than quietly shortened. A
  *                  play position that is unreadable at that bound reads
@@ -139,8 +148,9 @@ int cnc_backtrack(struct cnc *self, uint32_t num_steps);
  * @return                  0 on success
  *                          -EPERM if the driver is in neither the IDLE
  *                          nor the DISABLED state (from DISABLED the
- *                          start powers the steppers on), or if a stop or
- *                          a fault occurs while the start runs
+ *                          start powers the steppers on), or on the
+ *                          refusals of cnc_run (another start, a stop, a
+ *                          fault)
  *                          -ENODATA if there is no pulse data enqueued
  *                          -EIO if the engine's state is unknown
  *                          (cnc_engine_note) or its play position is
@@ -155,7 +165,8 @@ int cnc_backtrack(struct cnc *self, uint32_t num_steps);
 int cnc_resume(struct cnc *self, uint32_t laser_delay_steps);
 
 /**
- * Transitions to the disabled state. Powers off the steppers.
+ * Transitions to the disabled state. Powers off the steppers. In every
+ * state it moves the stop generation, so a run start in flight is refused.
  *
  * @return always 0
  */
@@ -252,7 +263,8 @@ u32 cnc_get_step_frequency(struct cnc *self);
  * @param freq  Frequency in Hz
  * @return      0 on success
  *              -ERANGE if freq is not within the valid range
- *              -EBUSY if the value cannot be set (e.g. driver is running)
+ *              -EBUSY while the driver is running or a run start holds
+ *              the claim (cnc_start_rates_errno)
  */
 int cnc_set_step_frequency(struct cnc *self, u32 freq);
 
@@ -267,7 +279,8 @@ u32 cnc_get_ramp_rate_hz_per_s(struct cnc *self);
  * @param hz_per_s  Ramp rate in Hz/s
  * @return          0 on success
  *                  -ERANGE if hz_per_s is not within the valid range
- *                  -EBUSY if the value cannot be set (e.g. driver is running)
+ *                  -EBUSY while the driver is running or a run start
+ *                  holds the claim (cnc_start_rates_errno)
  */
 int cnc_set_ramp_rate_hz_per_s(struct cnc *self, u32 hz_per_s);
 
@@ -535,9 +548,10 @@ struct cnc {
   /** The fault IRQ numbers, so a failed probe can free them before the
    *  GPIOs they belong to are released. */
   int fault_irqs[4];     /* NUM_STEPPER_FAULT_SIGNALS is 3; the dev_id carries two bits */
-  /** Bumped by every stop; a run start refuses to commit if it moved
-   *  while the start was in its sleeping section. */
-  unsigned int stop_generation;
+  /** The run start's claim and the stop generation every stop request
+   *  moves (cnc_backtrack.h), under status_lock: one start at a time, and
+   *  a start a stop landed on is refused at its commit. */
+  struct cnc_start start;
   /**
    * Atomic bitfield indicating faults that have not been handled.
    * If a fault needs to be asserted (esp. in hardirq context), use set_bit()

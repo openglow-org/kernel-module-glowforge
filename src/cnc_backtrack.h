@@ -26,15 +26,30 @@
  * never falls below that gap. The retained gap IS the backtrack history,
  * which is what lets a live-fed job pause the same way a preloaded one does.
  *
+ * A backward run reads the byte behind the play head and then moves the
+ * head, so it plays, inverted, the bytes the forward run played, newest
+ * first, and the resume replays them onto the same path. It stops dead at
+ * the dead stop: the oldest byte that is all three of the above, which a
+ * backward run still plays. Once a live feed has wrapped the ring, that
+ * byte is one less than a whole ring behind the write index: the script
+ * tests "empty" on masked indices, and a head a whole ring behind would
+ * read as an empty ring that is also full, so every later run would end at
+ * once and every write would be refused.
+ *
  * The controlled deceleration runs on past the waypoint, so the distance a
- * run can be asked for is the genuine span less that tail. Asking for more
- * would dead-stop the engine at the oldest genuine byte instead of ramping
- * it down.
+ * run can be asked for is the span back to the dead stop less that tail:
+ * the ticks the ramp plays, and two ramp intervals at the step frequency
+ * for the waypoint's tasklet and the ramp updates coming late, at two
+ * bytes a tick, because a backward run takes each power byte in the same
+ * tick as the step byte after it, and the one byte the waypoint's own tick
+ * can play after the waypoint. Asking for more would dead-stop the
+ * engine at the oldest genuine byte instead of ramping it down, an
+ * underrun under a live feed.
  *
  * The arithmetic is kept free of kernel dependencies so the host test can
  * pin it. The run-start gate's answer from what the ring reports, when a
  * failed channel-0 transfer leaves the engine's state unknown and halts it,
- * and the run start's commit live here for the same reason.
+ * and the run start's claim and commit live here for the same reason.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -65,6 +80,7 @@
 #include <stdint.h>
 #endif
 
+#include "cnc_ramp.h"
 #include "uapi/glowforge.h"
 
 /** Flags for cnc_buffer_clear(). */
@@ -172,10 +188,80 @@ static inline int cnc_run_gate_errno(bool unknown, int sync_err, bool empty)
 }
 
 /**
+ * The run start's claim and the stops that refuse it, kept under
+ * status_lock. A run start takes the claim before anything about the run
+ * changes and gives it back once it is over, committed or refused, its
+ * own undo done. While one start holds the claim no other start begins,
+ * and the step frequency and the ramp rate stay as that start read them.
+ * Every stop request, in every state, moves the stop generation, and the
+ * commit refuses a start whose generation moved since its claim, so a stop
+ * answered while a run was starting is never followed by that run.
+ */
+struct cnc_start {
+  unsigned int generation; /* moved by every stop request and driver stop */
+  bool claimed;            /* a run start holds the claim */
+};
+
+/** A stop request (stop, halt, disable, the dead-man close) or a driver
+ *  stop, in any state. */
+static inline void cnc_start_stop(struct cnc_start *s)
+{
+  s->generation++;
+}
+
+/**
+ * The claim, in the driver's @state: -EPERM while another start holds it,
+ * or in any state but idle or disabled, and nothing changes; else the
+ * claim is taken and *@gen holds the stop generation it was taken at.
+ */
+static inline int cnc_start_claim(struct cnc_start *s, enum cnc_state state,
+                                  unsigned int *gen)
+{
+  if (s->claimed || (state != STATE_IDLE && state != STATE_DISABLED)) {
+    return -EPERM;
+  }
+  s->claimed = true;
+  *gen = s->generation;
+  return 0;
+}
+
+/** Whether a stop landed since the claim taken at generation @gen. */
+static inline bool cnc_start_stopped(const struct cnc_start *s, unsigned int gen)
+{
+  return s->generation != gen;
+}
+
+/** The claim given back. */
+static inline void cnc_start_release(struct cnc_start *s)
+{
+  s->claimed = false;
+}
+
+/** A step frequency or ramp rate change in the driver's @state: -EBUSY
+ *  while running or while a start holds the claim. */
+static inline int cnc_start_rates_errno(const struct cnc_start *s, enum cnc_state state)
+{
+  return (state == STATE_RUNNING || s->claimed) ? -EBUSY : 0;
+}
+
+/**
+ * Whether a stepper fault refuses the commit, each argument a bit per
+ * fault line: one is latched (@triggered); one is pending in its tasklet
+ * (@pending: the handler took an edge while bottom halves were off, as
+ * they are under the commit's own lock, and the tasklet has not run); or a
+ * fault line reads asserted now (@live) and is not ignored (@ignored).
+ */
+static inline bool cnc_start_faulted(uint32_t triggered, uint32_t pending,
+                                     uint32_t live, uint32_t ignored)
+{
+  return (triggered | pending | (live & ~ignored)) != 0u;
+}
+
+/**
  * The run start's commit, taken under status_lock once the run's context
- * is written and the steppers are powered: @faulted, a fault is
- * triggered; @stopped, a stop landed since the start began (the stop
- * generation moved); @state, the driver's state; @unknown, whether the
+ * is written and the steppers are powered: @faulted, a fault refuses it
+ * (cnc_start_faulted); @stopped, a stop landed since the claim
+ * (cnc_start_stopped); @state, the driver's state; @unknown, whether the
  * engine's state is unknown (cnc_engine_after), which another caller's
  * failed transfer can make it in that window. -EPERM for a fault, a stop
  * that landed or a state that is neither idle nor disabled; -EIO for an
@@ -197,26 +283,60 @@ static inline int cnc_run_commit_errno(bool faulted, bool stopped,
 }
 
 /**
- * Steps consumed by a controlled deceleration from @step_freq (Hz) at
- * @ramp_rate (Hz/s): the v^2/2a tail the engine plays out after the
- * waypoint interrupt fires.
- *
- * Scaled through kHz so the product stays inside 32 bits - the driver side
- * of this runs on arm32, where a 64-bit divide is a libgcc call - and
- * rounded so the tail is overstated rather than understated.
+ * Ramp intervals at the step frequency the deceleration tail allows for
+ * past the ramp itself: the waypoint's tasklet and each ramp update run in
+ * softirq, and every interval that starts late plays more bytes.
+ */
+#define CNC_BACKTRACK_LATENCY_INTERVALS 2u
+
+/**
+ * Bytes a backward run plays in one tick, at most: a step byte and the
+ * power byte before it. Running backward, the script applies no power
+ * byte and takes each one in the same tick as the byte after it
+ * (sdma.asm do_power), so a stream whose power bytes are spaced by step
+ * bytes, as the feeder contract asks, plays at most two bytes a tick; a
+ * run of k power bytes would play k + 1.
+ */
+#define CNC_BACKTRACK_BYTES_PER_TICK 2u
+
+/**
+ * Bytes a backward run plays past its waypoint at @step_freq (Hz) and
+ * @ramp_rate (Hz/s): the ticks the controlled deceleration plays
+ * (cnc_ramp_decel_bytes, one byte a tick) and
+ * CNC_BACKTRACK_LATENCY_INTERVALS ramp intervals at @step_freq, each
+ * counted whole, at CNC_BACKTRACK_BYTES_PER_TICK bytes a tick, and the
+ * one byte the waypoint's own tick can play after it (a waypoint on a
+ * power byte takes the step byte behind it in the same tick). A ramp rate
+ * below one Hz per update never decelerates, so no history covers it (the
+ * largest count).
  */
 static inline uint32_t cnc_backtrack_decel_steps(uint32_t step_freq,
                                                  uint32_t ramp_rate)
 {
-  uint32_t f_khz = (step_freq + 999u) / 1000u;
-  uint32_t r_khz = ramp_rate / 1000u;
-  if (r_khz == 0u) { r_khz = 1u; }
-  return (step_freq * f_khz) / (2u * r_khz);
+  uint32_t ramp = cnc_ramp_decel_bytes(step_freq, ramp_rate / CNC_RAMP_UPDATES_PER_SEC);
+  uint32_t latency = CNC_BACKTRACK_LATENCY_INTERVALS *
+    ((step_freq + CNC_RAMP_UPDATES_PER_SEC - 1u) / CNC_RAMP_UPDATES_PER_SEC);
+  uint32_t ticks = (ramp > ~(uint32_t)0u - latency) ? ~(uint32_t)0u : ramp + latency;
+  return (ticks >= (~(uint32_t)0u - 1u) / CNC_BACKTRACK_BYTES_PER_TICK)
+    ? ~(uint32_t)0u : ticks * CNC_BACKTRACK_BYTES_PER_TICK + 1u;
 }
 
 /**
- * The longest backward run that can be asked for: genuine played bytes still
- * resident in the ring, less the deceleration tail.
+ * Bytes from the write index back to the dead stop: the oldest byte a
+ * backward run may play. Under the preload model that is the whole job;
+ * once a live feed has wrapped the ring it is one byte less than the ring,
+ * so the dead stop never masks to the write index.
+ */
+static inline uint32_t cnc_backtrack_span(uint32_t ring_size,
+                                          uint64_t total_bytes)
+{
+  return (total_bytes < ring_size) ? (uint32_t)total_bytes : ring_size - 1u;
+}
+
+/**
+ * The longest backward run that can be asked for: the bytes from the play
+ * head back to the dead stop (cnc_backtrack_span), which are played,
+ * genuine and still resident, less the deceleration tail.
  *
  * @ring_size:   size of the pulse ring in bytes
  * @unplayed:    bytes enqueued and not yet played (kfifo in - out)
@@ -228,22 +348,9 @@ static inline uint32_t cnc_backtrack_max_steps(uint32_t ring_size,
                                                uint64_t total_bytes,
                                                uint32_t decel_steps)
 {
-  uint64_t played = (total_bytes > unplayed) ? total_bytes - unplayed : 0;
-  uint32_t resident = ring_size - unplayed;
-  uint32_t genuine = (played < resident) ? (uint32_t)played : resident;
+  uint32_t span = cnc_backtrack_span(ring_size, total_bytes);
+  uint32_t genuine = (span > unplayed) ? span - unplayed : 0;
   return (genuine > decel_steps) ? genuine - decel_steps : 0;
-}
-
-/**
- * Bytes behind the write index that are genuine job data, i.e. how far back
- * of ``in`` the engine may consume before it must come to a dead stop. Under
- * the preload model that is the whole job; under a live feed the ring has
- * wrapped and it is the ring itself.
- */
-static inline uint32_t cnc_backtrack_span(uint32_t ring_size,
-                                          uint64_t total_bytes)
-{
-  return (total_bytes < ring_size) ? (uint32_t)total_bytes : ring_size;
 }
 
 #endif

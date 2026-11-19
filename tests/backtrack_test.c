@@ -15,9 +15,14 @@
  *   - the writer's retained gap is the floor, so a live-fed job keeps a
  *     pause's worth of history without the feeder arranging one;
  *   - the deceleration tail is held back, so a run that is allowed always
- *     ramps down instead of hitting the dead stop;
+ *     ramps down instead of hitting the dead stop: the tail is never
+ *     shorter than two bytes for every tick the deceleration plays, with
+ *     two ramp intervals of latency on top and the waypoint tick's byte,
+ *     at frequencies that are no multiple of 1000 too, and a ramp that
+ *     never decelerates leaves no history;
  *   - the dead stop is the start of the job while the job fits the ring,
- *     and one ring back once a live feed has wrapped it;
+ *     and one byte less than a ring back once a live feed has wrapped it,
+ *     so it never masks to the write index;
  *   - the run-start gate answers -ENODATA for a readable empty ring and
  *     -EIO for a ring whose play position is unreadable, never -ENODATA
  *     for the latter;
@@ -27,7 +32,13 @@
  *     a data clear that lands makes it known again;
  *   - each call site's kind of transfer (a clear's from its flags), the
  *     halt of a running engine whose state is unknown, and the run start's
- *     commit, which refuses an engine whose state became unknown.
+ *     commit, which refuses an engine whose state became unknown;
+ *   - the run start's claim: one start at a time, refused before it changes
+ *     anything, the rates held while it is claimed, and given back for the
+ *     next; a stop request between a claim and its commit refuses the
+ *     commit, across the generation's wrap;
+ *   - a stepper fault refuses the commit latched, pending in its tasklet,
+ *     or only on its line, unless that line is ignored.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -65,15 +76,51 @@ static uint32_t print_tail(void)
   return cnc_backtrack_decel_steps(PRINT_HZ, RAMP);
 }
 
-/* v^2/2a at the print tick: 10 kHz into a 125 kHz/s ramp is 400 steps.
- * Faster runs cost more, and the answer never underflows. */
+/* The deceleration as the ramp timer plays it, here in exact bytes: one
+ * 10 ms interval at each frequency, the first at the step frequency, then
+ * down by the ramp's update with a floor at 900 Hz, the floor's interval
+ * included. */
+static double played_decel(uint32_t freq, uint32_t ramp_rate)
+{
+  uint32_t delta = ramp_rate / 100u;
+  double bytes = 0.0;
+  for (;;) {
+    bytes += freq / 100.0;
+    if (freq <= 900u) {
+      return bytes;
+    }
+    freq = (freq > 900u + delta) ? freq - delta : 900u;
+  }
+}
+
+/* The tail: the ticks the deceleration plays, each interval counted whole,
+ * and two ramp intervals at the step frequency for the waypoint's tasklet
+ * and the ramp updates coming late, at two bytes a tick (a backward run
+ * takes a power byte in the same tick as the step byte after it), and the
+ * byte the waypoint's own tick can play after it. 2 x (461 + 200) + 1 at
+ * the print tick (a v^2/2a tail of 400 is short even of the 459 ticks the
+ * ramp plays); 2 x (3331 + 564) + 1 at the captured 28160 Hz tick, no
+ * multiple of 1000. Never shorter than that byte and two bytes for every
+ * tick of the deceleration played exactly and of the two intervals, at any
+ * step frequency and ramp the module takes. A ramp too slow to decelerate
+ * leaves no history. */
 static void test_decel_tail(void)
 {
-  CHECK(print_tail() == 400);
-  CHECK(cnc_backtrack_decel_steps(100000u, RAMP) == 40000);
-  CHECK(cnc_backtrack_decel_steps(1000u, 500000u) == 1);
-  /* A degenerate ramp rate must not divide by zero. */
-  CHECK(cnc_backtrack_decel_steps(PRINT_HZ, 0) > 0);
+  const uint32_t freqs[] = { 1000u, 10000u, 28160u, 100000u, 200000u };
+  const uint32_t rates[] = { 10000u, 125000u, 250000u, 500000u };
+  unsigned i, j;
+
+  CHECK(print_tail() == 1323);
+  CHECK(cnc_backtrack_decel_steps(28160u, RAMP) == 7791);
+  for (i = 0; i < sizeof(freqs) / sizeof(freqs[0]); i++) {
+    for (j = 0; j < sizeof(rates) / sizeof(rates[0]); j++) {
+      CHECK(cnc_backtrack_decel_steps(freqs[i], rates[j]) >=
+            1.0 + 2.0 * (played_decel(freqs[i], rates[j]) + 2.0 * freqs[i] / 100.0));
+    }
+  }
+  CHECK(cnc_backtrack_decel_steps(PRINT_HZ, 0) == ~(uint32_t)0u);
+  CHECK(cnc_backtrack_max_steps(RING, 0, 100u * 1024u * 1024u,
+                                cnc_backtrack_decel_steps(PRINT_HZ, 0)) == 0);
 }
 
 /* Preloaded job, paused part way in: the history is what has played. */
@@ -101,23 +148,23 @@ static void test_preload_nothing_played(void)
 static void test_preload_early_pause(void)
 {
   const uint64_t job = 1024u * 1024u;
-  uint32_t played = 500u;
+  uint32_t played = 1423u;
   uint32_t max = cnc_backtrack_max_steps(RING, (uint32_t)job - played, job,
                                          print_tail());
   CHECK(max < PAUSE_TICKS);
-  CHECK(max == 100);      /* 500 played, 400 of it owed to the ramp */
+  CHECK(max == 100);      /* 1423 played, 1323 of it owed to the tail */
 }
 
 /* A live feed several times the ring, topped up to the writer's gap: the
- * retained gap is the history, and it covers the factory pause with room to
- * spare. */
+ * retained gap, less the byte the dead stop keeps, is the history, and it
+ * covers the factory pause with room to spare. */
 static void test_streamed_ring_full(void)
 {
   const uint64_t total = 100u * 1024u * 1024u;
   uint32_t unplayed = RING - GAP;
   uint32_t max = cnc_backtrack_max_steps(RING, unplayed, total, print_tail());
 
-  CHECK(max == GAP - print_tail());
+  CHECK(max == GAP - 1u - print_tail());
   CHECK(max > PAUSE_TICKS);
 }
 
@@ -128,7 +175,7 @@ static void test_streamed_ring_half(void)
   uint32_t unplayed = RING / 2u;
   uint32_t max = cnc_backtrack_max_steps(RING, unplayed, total, print_tail());
 
-  CHECK(max == (RING / 2u) - print_tail());
+  CHECK(max == (RING / 2u) - 1u - print_tail());
 }
 
 /* The gap floor holds for every fill a writer can legally leave behind, once
@@ -140,7 +187,7 @@ static void test_gap_is_the_floor(void)
 
   for (unplayed = 0; unplayed <= RING - GAP; unplayed += 64u * 1024u) {
     uint32_t max = cnc_backtrack_max_steps(RING, unplayed, total, print_tail());
-    CHECK(max >= GAP - print_tail());
+    CHECK(max >= GAP - 1u - print_tail());
     CHECK(max <= RING - unplayed);
     CHECK(max > PAUSE_TICKS);
   }
@@ -154,7 +201,7 @@ static void test_long_soak_does_not_wrap(void)
   uint32_t unplayed = 1024u;
   uint32_t max = cnc_backtrack_max_steps(RING, unplayed, total, print_tail());
 
-  CHECK(max == RING - unplayed - print_tail());
+  CHECK(max == RING - 1u - unplayed - print_tail());
 }
 
 /* An empty ring has no history, and a tail longer than the history clamps to
@@ -166,21 +213,28 @@ static void test_no_history(void)
   CHECK(cnc_backtrack_max_steps(RING, 0, 100, 100000u) == 0);
 }
 
-/* The dead stop: the start of the job while the job fits the ring, one ring
- * back once a live feed has wrapped it. Either way it is a real index behind
- * the write head, so a backward run cannot walk out of genuine data. */
+/* The dead stop: the start of the job while the job fits the ring, one byte
+ * less than a ring back once a live feed has wrapped it, from a job of
+ * exactly one ring on. Either way it is a real index behind the write head,
+ * so a backward run cannot walk out of genuine data, and it never masks to
+ * the write index: a head that stopped there would read as an empty ring
+ * that is also full. */
 static void test_dead_stop_span(void)
 {
   const uint32_t in = 0x1234u;            /* wrapped indexes are ordinary */
+  const uint32_t mask = RING - 1u;
   uint64_t job = 1024u * 1024u;
   uint64_t streamed = 100u * 1024u * 1024u;
 
   CHECK(cnc_backtrack_span(RING, job) == job);
-  CHECK(cnc_backtrack_span(RING, streamed) == RING);
+  CHECK(cnc_backtrack_span(RING, streamed) == RING - 1u);
+  CHECK(cnc_backtrack_span(RING, RING) == RING - 1u);
+  CHECK(cnc_backtrack_span(RING, RING - 1u) == RING - 1u);
   CHECK(cnc_backtrack_span(RING, 0) == 0);
-  /* in - span is the oldest genuine byte; the distance back to it is never
-   * more than the ring holds. */
-  CHECK((uint32_t)(in - (in - cnc_backtrack_span(RING, streamed))) == RING);
+  CHECK(((in - cnc_backtrack_span(RING, streamed)) & mask) != (in & mask));
+  CHECK(((in - cnc_backtrack_span(RING, RING)) & mask) != (in & mask));
+  /* in - span is the oldest genuine byte; the distance back to it is less
+   * than the ring holds. */
   CHECK((uint32_t)(in - (in - cnc_backtrack_span(RING, job))) == job);
 }
 
@@ -283,6 +337,62 @@ static void test_run_commit(void)
   CHECK(cnc_run_commit_errno(false, true, STATE_IDLE, true) == -EPERM);
 }
 
+/* The run start's claim, played as two writers would: while start A holds
+ * it, start B is refused before it changes anything, and the step
+ * frequency and ramp rate cannot change under A; A commits and gives the
+ * claim back, and the next start goes, from idle or disabled only, with
+ * the rates held under a claim from disabled too. */
+static void test_one_run_start_at_a_time(void)
+{
+  struct cnc_start s = { 0u, false };
+  unsigned int a = 0, b = 0;
+
+  CHECK(cnc_start_claim(&s, STATE_IDLE, &a) == 0);
+  CHECK(cnc_start_claim(&s, STATE_IDLE, &b) == -EPERM);
+  CHECK(cnc_start_rates_errno(&s, STATE_IDLE) == -EBUSY);
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, a), STATE_IDLE, false) == 0);
+  cnc_start_release(&s);
+  CHECK(cnc_start_rates_errno(&s, STATE_IDLE) == 0);
+  CHECK(cnc_start_rates_errno(&s, STATE_RUNNING) == -EBUSY);
+  CHECK(cnc_start_claim(&s, STATE_DISABLED, &b) == 0);
+  CHECK(cnc_start_rates_errno(&s, STATE_DISABLED) == -EBUSY);
+  cnc_start_release(&s);
+  CHECK(cnc_start_claim(&s, STATE_RUNNING, &b) == -EPERM);
+  CHECK(cnc_start_claim(&s, STATE_FAULT, &b) == -EPERM);
+  CHECK(cnc_start_claim(&s, STATE_UNDERRUN, &b) == -EPERM);
+  CHECK(!s.claimed);
+}
+
+/* A stop request in idle between a start's claim and its commit refuses
+ * the commit; one before the claim does not. The generation is compared,
+ * not ordered, so its wrap changes nothing. */
+static void test_a_stop_refuses_the_start_in_flight(void)
+{
+  struct cnc_start s = { ~0u - 1u, false };
+  unsigned int gen = 0;
+
+  cnc_start_stop(&s);
+  CHECK(cnc_start_claim(&s, STATE_IDLE, &gen) == 0);
+  CHECK(!cnc_start_stopped(&s, gen));
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false) == 0);
+  cnc_start_stop(&s);
+  CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false) == -EPERM);
+  cnc_start_release(&s);
+}
+
+/* A stepper fault refuses the commit when it is latched, when it is still
+ * pending in its tasklet, and when it is only on its line; a line that is
+ * ignored refuses nothing, and the others still count beside it. */
+static void test_a_fault_pending_or_on_its_line_refuses_the_commit(void)
+{
+  CHECK(!cnc_start_faulted(0, 0, 0, 0));
+  CHECK(cnc_start_faulted(1u << 1, 0, 0, 0));
+  CHECK(cnc_start_faulted(0, 1u << 2, 0, 0));
+  CHECK(cnc_start_faulted(0, 0, 1u << 0, 0));
+  CHECK(!cnc_start_faulted(0, 0, 1u << 0, 1u << 0));
+  CHECK(cnc_start_faulted(0, 0, (1u << 0) | (1u << 1), 1u << 0));
+}
+
 /* Played as the module plays it, with each call site's kind: a clear whose
  * context load times out leaves the fifo reset and the engine on its old
  * head and tail; the next write's head sync and publish land, and the run
@@ -332,6 +442,9 @@ int main(void)
   test_each_transfer_kind();
   test_unknown_halts_a_running_engine();
   test_run_commit();
+  test_one_run_start_at_a_time();
+  test_a_stop_refuses_the_start_in_flight();
+  test_a_fault_pending_or_on_its_line_refuses_the_commit();
   test_failed_transfers_refuse_the_run_until_a_clear();
 
   if (failures) {

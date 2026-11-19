@@ -266,3 +266,22 @@ u32 io_pwm_sample_register_address(struct pwm_channel *pwm_channel)
     return 0;
   }
 }
+
+
+int io_pwm_map_sample(struct device *dev, struct pwm_channel *pwm_channel)
+{
+  /* The PWM driver holds the register block's region; this is a second
+   * mapping of the one register, as the SDMA script's own address is. */
+  u32 phys = io_pwm_sample_register_address(pwm_channel);
+  if (!phys) {
+    return -ENODEV;
+  }
+  pwm_channel->sample_reg = devm_ioremap(dev, phys, sizeof(u32));
+  return pwm_channel->sample_reg ? 0 : -ENOMEM;
+}
+
+
+void io_pwm_write_sample(struct pwm_channel *pwm_channel, u32 sample)
+{
+  writel(sample, pwm_channel->sample_reg);
+}

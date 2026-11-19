@@ -14,7 +14,9 @@
  *     ticks and ramps the machine runs: a 10 kHz print and a 28160 Hz print
  *     at the kernel's default ramp and at the fastest one;
  *   - a resume whose lead ends inside that acceleration is refused, and a
- *     lead of 0 (forward with the laser off) never is.
+ *     lead of 0 (forward with the laser off) never is;
+ *   - the bytes a deceleration plays, as the ramp timer plays it: the step
+ *     frequency's interval, each saturating step's, and the floor's.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -99,12 +101,26 @@ static void test_a_short_lead_is_refused(void)
   CHECK(cnc_resume_lead_errno(30000u, 10000u, 0u) == -ERANGE);
 }
 
+/* From 10 kHz at the default ramp: 10000, 8750, ... 1250 Hz, then the
+ * floor, 10 ms each, each interval counted whole: 461 bytes (459 played
+ * exactly). From the captured 28160 Hz tick, 3331; from the slowest step
+ * frequency, its own interval and the floor's, 19. No ramp never reaches
+ * the floor: no history covers it. */
+static void test_decel_length(void)
+{
+  CHECK(cnc_ramp_decel_bytes(10000u, DEFAULT_DELTA) == 461u);
+  CHECK(cnc_ramp_decel_bytes(28160u, DEFAULT_DELTA) == 3331u);
+  CHECK(cnc_ramp_decel_bytes(1000u, FASTEST_DELTA) == 19u);
+  CHECK(cnc_ramp_decel_bytes(10000u, 0u) == ~(uint32_t)0u);
+}
+
 int main(void)
 {
   test_decel_saturates_at_the_floor();
   test_accel_is_clamped_at_the_step_frequency();
   test_accel_length();
   test_a_short_lead_is_refused();
+  test_decel_length();
 
   if (failures) {
     fprintf(stderr, "ramp_test: %d check(s) failed\n", failures);

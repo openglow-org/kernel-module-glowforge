@@ -20,6 +20,11 @@
  * module refuses a shorter one. A feeder that computes its own minimum uses
  * this same arithmetic.
  *
+ * A backward run decelerates past its waypoint, so how far back it may be
+ * asked to go is the history less what that deceleration plays
+ * (cnc_backtrack.h), counted here in ticks the way the ramp timer plays
+ * them.
+ *
  * The arithmetic is kept free of kernel dependencies so the host test can
  * pin it; the ramp timer applies the same step functions.
  *
@@ -108,6 +113,36 @@ static inline uint32_t cnc_ramp_accel_bytes(uint32_t step_freq, uint32_t delta)
     freq = cnc_ramp_accel_next(freq, delta, step_freq, &done);
   }
   return bytes;
+}
+
+/**
+ * Bytes a controlled deceleration from @step_freq plays at a ramp @delta
+ * per update, as the ramp timer plays them: the first update comes one
+ * interval after the deceleration starts, so one interval at @step_freq;
+ * then one at each frequency the saturating step gives, down to the floor
+ * and the floor's own interval (the update after it stops the run). Each
+ * interval is counted whole. A zero @delta never reaches the floor, so no
+ * history covers it (the largest count).
+ *
+ * The count is in played bytes at one byte per tick, as for
+ * cnc_ramp_accel_bytes; a backward run takes a power byte in the same tick
+ * as the step byte after it, and cnc_backtrack_decel_steps counts that.
+ */
+static inline uint32_t cnc_ramp_decel_bytes(uint32_t step_freq, uint32_t delta)
+{
+  uint32_t freq = step_freq;
+  uint32_t bytes = 0;
+
+  if (delta == 0u) {
+    return ~(uint32_t)0u;
+  }
+  for (;;) {
+    bytes += (freq + CNC_RAMP_UPDATES_PER_SEC - 1u) / CNC_RAMP_UPDATES_PER_SEC;
+    if (freq <= CNC_RAMP_MIN_HZ) {
+      return bytes;
+    }
+    freq = cnc_ramp_decel_next(freq, delta);
+  }
 }
 
 /**

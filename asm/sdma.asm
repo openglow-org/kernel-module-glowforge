@@ -12,7 +12,9 @@
 #              the i.MX6 SDMA (no functional unit behind it): plain storage.
 #   (r7, 21) - physical address of the end-of-data mailbox (see alldone).
 #              Also a reserved context word.
-#   scratch[5] (r7, 29) - FIFO "in" index (tail)
+#   scratch[5] (r7, 29) - FIFO "in" index (tail); for a backward run, the
+#                         dead stop: the oldest byte it may play, which it
+#                         plays before it stops
 #   scratch[6] (r7, 30) - direction; 0x00000001=forward, 0xFFFFFFFF=backward.
 #                         Also zeroed at end-of-data and reused as an
 #                         "end-of-data interrupt already sent" sentinel (see
@@ -90,8 +92,9 @@
 # laser state, never the stopped run's.
 #
 # Layout: branches are 8-bit displacements, so the main loop keeps only the
-# per-byte path; the waypoint action, the power-level path and the first
-# end-of-data tick live past the loop, reached by short forward branches.
+# per-byte path; the backward read, the waypoint action, the power-level path
+# and the first end-of-data tick live past the loop, reached by short forward
+# branches.
 
 start:
   ldi r1, 1     # constant
@@ -137,7 +140,14 @@ fifo_consume_byte_no_iflag_clear:
   cmpeq r0, r2
   bt alldone
 
+  # Running backward, the byte to play is the one behind the head
+  # (back_read, past the loop).
+  ld r2, (r7, 30)   # get the increment
+  btsti r2, 31      # check if negative
+  bt back_read
+
   # read byte of pulse data from offset in r0
+read_byte:
   add r0, r6
   stf r0, 0x10  # (MSA|FR) set source address, no autoincrement
   ldf r2, 0x09  # (MD|SZ8) read byte from source address
@@ -324,6 +334,18 @@ restart_relay:
   # (the bt above is always taken).
   btsti r1, 0   # always true
   bt start
+
+
+back_read:
+  # Running backward, the byte to play is the one behind the head: the last
+  # byte played forward. The head still moves at the end of the byte, so a
+  # backward run plays, inverted, exactly the bytes the forward run played,
+  # newest first, down to and including the byte at the dead stop (scratch5),
+  # and the resume replays them onto the same path. Reachable only by label.
+  subi r0, 1    # the byte behind the head
+  and r0, r4    # apply bitmask
+  btsti r1, 0   # always true
+  bt read_byte
 
 
 alldone:
