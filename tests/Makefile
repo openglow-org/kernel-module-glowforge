@@ -36,7 +36,7 @@ sdma_script_test: sdma_script_test.c sdma.asm.h
 	$(CC) $(CFLAGS) -o $@ sdma_script_test.c
 
 pic_stats_test: pic_stats_test.c ../src/pic_stats.c ../src/pic_stats.h ../src/pic_sampler_policy.h \
-		../src/pic_sampler_core.h ../src/pic_frame.h ../src/portable.h ../src/uapi/glowforge.h
+		../src/pic_sampler_core.h ../src/pic_bus.h ../src/pic_frame.h ../src/portable.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ pic_stats_test.c ../src/pic_stats.c
 
 pwm_duty_test: pwm_duty_test.c ../src/pwm_duty.h ../src/portable.h
@@ -64,10 +64,12 @@ feed_test: feed_test.c ../src/cnc_feed.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ feed_test.c
 
 # channel0_lint.pl: every channel-0 transfer in src/cnc*.c reaches
-# cnc_engine_note with its call site's kind.
+# cnc_engine_note with its call site's kind. pic_bus_lint.pl: the PIC
+# driver reaches its bus only through src/pic_bus.h's rules.
 check: all
 	@set -e; for t in $(TESTS); do ./$$t; done
 	@perl channel0_lint.pl ../src
+	@perl pic_bus_lint.pl ../src
 
 clean:
 	rm -f $(TESTS) sdma.asm.h

@@ -25,6 +25,7 @@
 #define KERNEL_SRC_PIC_PRIVATE_H_
 
 #include "pic.h"
+#include "pic_bus.h"
 #include "pic_frame.h"
 #include "pic_sampler_core.h"
 #include "notifiers.h"
@@ -77,6 +78,9 @@ struct pic {
    *  and hex reads return this. Under the lock. */
   struct pic_transaction user_rx[MAX_REGISTERS_PER_TRANSFER];
   size_t user_rx_size;
+  /** The bus's state (pic_bus.h): closed at shutdown, the outputs last
+   *  sent, the resyncs since probe. Under the lock. */
+  struct pic_bus bus;
   /** Notifiers */
   struct notifier_block dms_notifier;
   /** Work queue for LED brightness writes (SPI transfers). */
@@ -100,6 +104,8 @@ int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg,
 int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg, enum pic_register last_reg, const char *buf, size_t count);
 int pic_copy_last_read_data(struct spi_device *spi, void *buf);
 int pic_write_data(struct spi_device *spi, const void *buf, size_t count);
+int pic_recover(struct spi_device *spi);
+int pic_restore_outputs(struct spi_device *spi);
 
 /* defined in pic_leds.c */
 int pic_register_leds(struct spi_device *spi);
@@ -111,5 +117,6 @@ void pic_sampler_start(struct spi_device *spi);
 void pic_sampler_stop(struct spi_device *spi);
 ssize_t pic_sampler_means_show(struct spi_device *spi, char *buf);
 ssize_t pic_sampler_snapshot_show(struct spi_device *spi, char *buf);
+uint64_t pic_sampler_errors(struct spi_device *spi);
 
 #endif

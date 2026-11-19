@@ -15,6 +15,8 @@
  *   last good read (a stall, an overrun, failed reads between). The windows
  *   then start over, so "the last second" holds only reads from the last
  *   second, never an old run with a new read on its end.
+ * - When a recovery of the PIC is due: at most once a second, so a PIC that
+ *   is gone costs the bus one resync a second, not one a read.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -89,6 +91,17 @@ static inline int pic_sampler_fresh(int running, long long read_ns, long long no
 static inline int pic_sampler_run_broken(long long prev_ns, long long now_ns, unsigned int hz)
 {
   return prev_ns != 0 && now_ns - prev_ns > 2 * pic_sampler_period_ns(hz);
+}
+
+/** The least time between two recoveries of the PIC (a resync, or its
+ *  outputs written again). */
+#define PIC_SAMPLER_RECOVER_NS PIC_SAMPLER_NS_PER_S
+
+/** Whether a recovery is due at @now_ns, the last one tried at @last_ns
+ *  (0: none yet). */
+static inline int pic_sampler_recover_due(long long last_ns, long long now_ns)
+{
+  return last_ns == 0 || now_ns - last_ns >= PIC_SAMPLER_RECOVER_NS;
 }
 
 #endif

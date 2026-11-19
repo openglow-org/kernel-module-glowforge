@@ -17,6 +17,13 @@
  * current ones. The single-register attributes are unchanged and still read
  * the PIC live.
  *
+ * A read without the PIC's ID is logged once a run of them, and the thread
+ * recovers the PIC (pic_sampler_core.h): a resync and its outputs written
+ * again (pic_recover, pic_bus.h), or, once reads are good again, the
+ * outputs written again (pic_restore_outputs), at most once a second. The
+ * failed reads stay readable in /sys/glowforge/pic/errors when the means
+ * refuse.
+ *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
  *
@@ -114,6 +121,39 @@ static void pic_sampler_op_thread_stop(void *ctx)
   }
 }
 
+static int pic_sampler_op_resync(void *ctx)
+{
+  return pic_recover(ctx);
+}
+
+static void pic_sampler_op_restore(void *ctx)
+{
+  pic_restore_outputs(ctx);
+}
+
+/* One line a report, rate-limited on top of the core's once a run: a PIC
+ * that comes and goes cannot flood the console. */
+static void pic_sampler_op_report(void *ctx, enum pic_sampler_report what, int pads, uint64_t failed)
+{
+  struct device *dev = &((struct spi_device *)ctx)->dev;
+
+  switch (what) {
+  case PIC_REPORT_LOST:
+    dev_warn_ratelimited(dev, "stopped answering: a sampler read without the PIC's ID");
+    break;
+  case PIC_REPORT_RESYNC_FAILED:
+    dev_warn_ratelimited(dev, "not back in step (%d); trying again once a second", pads);
+    break;
+  case PIC_REPORT_RESYNCED:
+    dev_warn_ratelimited(dev, "back in step after %d padding byte(s) and %llu failed reads", pads,
+                         (unsigned long long)failed);
+    break;
+  case PIC_REPORT_BACK:
+    dev_warn_ratelimited(dev, "answering again after %llu failed reads", (unsigned long long)failed);
+    break;
+  }
+}
+
 static const struct pic_sampler_ops pic_sampler_ops = {
   .now = pic_sampler_op_now,
   .read = pic_sampler_op_read,
@@ -123,6 +163,9 @@ static const struct pic_sampler_ops pic_sampler_ops = {
   .free_ring = pic_sampler_op_free_ring,
   .thread_start = pic_sampler_op_thread_start,
   .thread_stop = pic_sampler_op_thread_stop,
+  .resync = pic_sampler_op_resync,
+  .restore = pic_sampler_op_restore,
+  .report = pic_sampler_op_report,
 };
 
 
@@ -214,4 +257,10 @@ ssize_t pic_sampler_snapshot_show(struct spi_device *spi, char *buf)
     return -ENODATA;
   }
   return pic_sampler_snapshot_pack(buf, &snap);
+}
+
+
+uint64_t pic_sampler_errors(struct spi_device *spi)
+{
+  return pic_sampler_errors_read(&pic_sampler_of(spi)->core, &pic_sampler_ops, spi);
 }

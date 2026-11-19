@@ -21,6 +21,15 @@
  *   not running with nothing allocated. The ring is freed only after the
  *   thread has stopped and running is clear, so neither the thread nor a
  *   reader touches freed memory.
+ * - A PIC that stops answering: the first failed read is reported once,
+ *   and the thread tries a recovery at once, or a second after the last
+ *   recovery if one ran less than a second ago; then at most once a second
+ *   (pic_sampler_recover_due): a resync while reads fail, and once reads
+ *   are good again with no resync, the outputs written again. The run of
+ *   failed reads ends at a recovery that worked, reported once; a resync
+ *   that did not work is reported once a run. The failed reads are counted
+ *   and stay readable when the means refuse. The resync and the rewrite
+ *   themselves are the bus's (pic_bus.h).
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -85,6 +94,28 @@ struct pic_sampler_core {
   long long read_ns;
   uint64_t reads;
   uint64_t errors;
+  /** The thread's own, outside the lock: a run of failed reads is under
+   *  way, its count, whether a failed resync of it was reported, and when
+   *  the last recovery was tried (0: none yet). */
+  int failing;
+  uint64_t failed;
+  int resync_failed_said;
+  long long recovered_ns;
+};
+
+/** What the thread reports (logs) about the PIC. */
+enum pic_sampler_report {
+  /** The first failed read of a run (after good reads, or the first read). */
+  PIC_REPORT_LOST,
+  /** A resync that did not bring the PIC back: the first of a run only. */
+  PIC_REPORT_RESYNC_FAILED,
+  /** A resync brought the PIC back, @pads padding bytes (0: it was in
+   *  step), after @failed failed reads; its outputs were written again
+   *  (the resync logs a write that failed). */
+  PIC_REPORT_RESYNCED,
+  /** Good reads again with no resync, after @failed failed reads; the
+   *  outputs were written again (the restore logs a write that failed). */
+  PIC_REPORT_BACK,
 };
 
 /** The kernel's side; ctx is the caller's own. */
@@ -104,6 +135,16 @@ struct pic_sampler_ops {
    *  once it has ended). */
   int (*thread_start)(void *ctx);
   void (*thread_stop)(void *ctx);
+  /** A recovery of the PIC (pic_bus_recover, pic_bus.h): the resync and,
+   *  once its ID reads, every output written again with the last value
+   *  sent. The padding bytes sent (0: it was in step), or a negative
+   *  errno. */
+  int (*resync)(void *ctx);
+  /** Under the PIC's lock: every output written again with the last value
+   *  sent. */
+  void (*restore)(void *ctx);
+  /** A report (enum pic_sampler_report), with the numbers it names. */
+  void (*report)(void *ctx, enum pic_sampler_report what, int pads, uint64_t failed);
 };
 
 /** One read, under the lock: @ret is its transfer's result, @start_ns the
@@ -144,7 +185,15 @@ static inline int pic_sampler_take(struct pic_sampler_core *c, long long start_n
 }
 
 /** One cycle of the thread: the read's time, the transfer, then the read
- *  taken under the lock. Returns pic_sampler_take's verdict. */
+ *  taken under the lock; then, outside the lock, what a run of failed
+ *  reads calls for. The first failed read of a run is reported. While
+ *  reads fail, a resync is tried when a recovery is due
+ *  (pic_sampler_recover_due); one that brings the PIC back ends the run,
+ *  and the first that does not is reported. A good read in a run ends it
+ *  once a recovery is due, with the outputs written again first, since
+ *  whatever kept the PIC from answering (a reset of its own, a write that
+ *  landed out of step) may have changed them. Returns pic_sampler_take's
+ *  verdict. */
 static inline int pic_sampler_cycle(struct pic_sampler_core *c, const struct pic_sampler_ops *o,
                                     void *ctx)
 {
@@ -154,11 +203,56 @@ static inline int pic_sampler_cycle(struct pic_sampler_core *c, const struct pic
    * least as old as it is, never newer. */
   long long start_ns = o->now(ctx);
   int ret = o->read(ctx, regs);
+  int pads;
 
   o->lock(ctx);
   ret = pic_sampler_take(c, start_ns, ret, regs);
   o->unlock(ctx);
+  if (ret == 0 && !c->failing) {
+    return 0;
+  }
+  if (ret != 0) {
+    if (!c->failing) {
+      c->failing = 1;
+      c->failed = 0;
+      c->resync_failed_said = 0;
+      o->report(ctx, PIC_REPORT_LOST, 0, 0);
+    }
+    c->failed++;
+  }
+  if (!pic_sampler_recover_due(c->recovered_ns, start_ns)) {
+    return ret;
+  }
+  c->recovered_ns = start_ns;
+  if (ret == 0) {
+    o->restore(ctx);
+    o->report(ctx, PIC_REPORT_BACK, 0, c->failed);
+    c->failing = 0;
+    return 0;
+  }
+  pads = o->resync(ctx);
+  if (pads >= 0) {
+    o->report(ctx, PIC_REPORT_RESYNCED, pads, c->failed);
+    c->failing = 0;
+  } else if (!c->resync_failed_said) {
+    o->report(ctx, PIC_REPORT_RESYNC_FAILED, pads, c->failed);
+    c->resync_failed_said = 1;
+  }
   return ret;
+}
+
+/** The failed reads since the sampler started, under the lock: readable
+ *  whatever the newest read's age, so a PIC that has stopped answering can
+ *  be told from one never sampled (0 with no sampler). */
+static inline uint64_t pic_sampler_errors_read(const struct pic_sampler_core *c,
+                                               const struct pic_sampler_ops *o, void *ctx)
+{
+  uint64_t n;
+
+  o->lock(ctx);
+  n = c->errors;
+  o->unlock(ctx);
+  return n;
 }
 
 /** The thread's next tick after the one at @next_ns, at @now_ns: the next
@@ -325,6 +419,10 @@ static inline enum pic_sampler_start pic_sampler_start_core(struct pic_sampler_c
   c->read_ns = 0;
   c->reads = 0;
   c->errors = 0;
+  c->failing = 0;
+  c->failed = 0;
+  c->resync_failed_said = 0;
+  c->recovered_ns = 0;
   o->lock(ctx);
   c->running = 1;
   o->unlock(ctx);

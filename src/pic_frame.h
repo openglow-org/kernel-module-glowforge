@@ -18,6 +18,17 @@
  *   or all ones. A single register is therefore read with register 0 in
  *   the same transfer (pic_frame_single_read), and the sampler's read of
  *   every register is judged by the same rule (pic_reply_counts).
+ * - The PIC frames by counting bytes, not by chip select, and keeps its
+ *   power across a warm reboot of the SoC, so a transfer the reset cuts
+ *   leaves it out of step: it takes a later byte of every frame as its
+ *   command. A read of zero bytes is a read of register 0 in any phase, so
+ *   where the ID's two bytes land in its reply gives the phase
+ *   (pic_frame_phase), and that many zero bytes more complete the PIC's
+ *   transaction (pic_resync, pic_bus.h).
+ * - The outputs the driver last sent: every write frame of a transfer the
+ *   bus admits, to a register from PIC_FIRST_OUTPUT_REGISTER to
+ *   PIC_LAST_OUTPUT_REGISTER (pic_outputs_take, from pic_bus_transfer), so
+ *   they can be written again once the PIC is back.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -124,6 +135,65 @@ static inline int pic_single_read_result(const struct pic_transaction *rx, int s
     return -EIO;
   }
   return rx[1].value;
+}
+
+/** The bytes of one frame. */
+#define PIC_FRAME_BYTES 3
+
+/** A read of this many zero bytes shows the PIC's phase (pic_frame_phase):
+ *  three of its transactions, two of them whole in any phase. */
+#define PIC_PHASE_READ_BYTES (3 * PIC_FRAME_BYTES)
+
+/** The PIC's phase from its reply @rx to PIC_PHASE_READ_BYTES zero bytes:
+ *  the byte of the transfer its transactions start at, 0 in step, 1 or 2
+ *  when it takes that byte as its command; -1 when no phase shows. Each
+ *  zero byte it takes as a command reads register 0, whose reply, the ID
+ *  word's low byte then its high byte, comes back on the next two bytes,
+ *  so a phase shows only where two whole replies of the ID land. Two
+ *  phases cannot both show: each would need one byte to be both halves. */
+static inline int pic_frame_phase(const uint8_t *rx)
+{
+  const uint8_t lo = PIC_MAGIC_NUMBER & 0xff;
+  const uint8_t hi = PIC_MAGIC_NUMBER >> 8;
+  int s;
+
+  for (s = 0; s < PIC_FRAME_BYTES; s++) {
+    if (rx[s + 1] == lo && rx[s + 2] == hi &&
+        rx[s + 1 + PIC_FRAME_BYTES] == lo && rx[s + 2 + PIC_FRAME_BYTES] == hi) {
+      return s;
+    }
+  }
+  return -1;
+}
+
+/** Whether both frames of @rx, a reply to the zero bytes of
+ *  pic_frame_single_read(PIC_REG_DUMMY), read the PIC's ID, as bytes. */
+static inline int pic_frame_id_twice(const uint8_t *rx)
+{
+  return pic_reply_counts((pic_value)(rx[1] | rx[2] << 8)) &&
+         pic_reply_counts((pic_value)(rx[4] | rx[5] << 8));
+}
+
+/** The output registers' values @tx (@len bytes, whole frames) sent: every
+ *  write frame to a register from PIC_FIRST_OUTPUT_REGISTER to
+ *  PIC_LAST_OUTPUT_REGISTER, taken into @outputs (PIC_NUM_OUTPUT_REGISTERS
+ *  values, in register order). Reads, writes to other registers and a
+ *  length that is not whole frames take nothing. */
+static inline void pic_outputs_take(pic_value *outputs, const void *tx, size_t len)
+{
+  const uint8_t *b = tx;
+  size_t i;
+
+  if (len % PIC_FRAME_BYTES != 0) {
+    return;
+  }
+  for (i = 0; i < len; i += PIC_FRAME_BYTES) {
+    unsigned int reg = (b[i] & 0x7f) >> 1;
+
+    if ((b[i] & 0x80) && reg >= PIC_FIRST_OUTPUT_REGISTER && reg <= PIC_LAST_OUTPUT_REGISTER) {
+      outputs[reg - PIC_FIRST_OUTPUT_REGISTER] = (pic_value)(b[i + 1] | b[i + 2] << 8);
+    }
+  }
 }
 
 #endif

@@ -71,4 +71,6 @@ int pic_probe(struct spi_device *spi);
 
 void pic_remove(struct spi_device *spi);
 
+void pic_shutdown(struct spi_device *spi);
+
 #endif

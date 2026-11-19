@@ -208,6 +208,28 @@ static ssize_t snapshot_show(struct device *dev, struct device_attribute *attr, 
 DEFINE_DEVICE_ATTR(ATTR_PIC_MEANS, S_IRUSR, means_show, NULL);
 DEFINE_DEVICE_ATTR(ATTR_PIC_SNAPSHOT, S_IRUSR, snapshot_show, NULL);
 
+/** The sampler's failed reads since probe, readable when the means refuse,
+ *  and the resyncs that brought the PIC back in step (pic_bus.h). Neither
+ *  makes a transfer. */
+static ssize_t errors_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+  return scnprintf(buf, PAGE_SIZE, "%llu\n", (unsigned long long)pic_sampler_errors(to_spi_device(dev)));
+}
+
+static ssize_t resyncs_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+  struct pic *self = spi_get_drvdata(to_spi_device(dev));
+  unsigned int n;
+
+  mutex_lock(&self->lock);
+  n = pic_bus_resyncs(&self->bus);
+  mutex_unlock(&self->lock);
+  return scnprintf(buf, PAGE_SIZE, "%u\n", n);
+}
+
+DEFINE_DEVICE_ATTR(ATTR_PIC_ERRORS, S_IRUSR, errors_show, NULL);
+DEFINE_DEVICE_ATTR(ATTR_PIC_RESYNCS, S_IRUSR, resyncs_show, NULL);
+
 
 static struct attribute *pic_attrs[] = {
   DEV_ATTR_PTR(ATTR_PIC_ID),
@@ -236,6 +258,8 @@ static struct attribute *pic_attrs[] = {
   DEV_ATTR_PTR(ATTR_PIC_HEX),
   DEV_ATTR_PTR(ATTR_PIC_MEANS),
   DEV_ATTR_PTR(ATTR_PIC_SNAPSHOT),
+  DEV_ATTR_PTR(ATTR_PIC_ERRORS),
+  DEV_ATTR_PTR(ATTR_PIC_RESYNCS),
   NULL
 };
 

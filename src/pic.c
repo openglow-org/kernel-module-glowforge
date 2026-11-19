@@ -27,6 +27,7 @@
 #include "notifiers.h"
 #include <linux/delay.h>
 #include <linux/lockdep.h>
+#include <linux/workqueue.h>
 
 extern struct kobject *glowforge_kobj;
 
@@ -39,12 +40,6 @@ extern unsigned int pic_settle_us;
  * the value.
  */
 #define VERIFY_WRITES 1
-
-/**
- * If 1, check the presence of the PIC by reading 16 bits from register 0
- * and comparing it with the magic value.
- */
-#define ENABLE_DEVICE_DETECTION 1
 
 /**
  * Microseconds the PIC needs to settle between words (the controller's
@@ -66,18 +61,61 @@ extern unsigned int pic_settle_us;
  * by pic_settle_us of the CPU kept busy, longer than one sampler loop, and
  * the value read was converted under the same load whoever the caller is
  * and whatever it was doing. Zero turns it off.
+ *
+ * The bus's xfer (pic_bus.h): reached only through pic_bus_transfer, which
+ * refuses it once the bus is closed and takes the outputs its frames carry.
  */
-static int pic_transfer(struct pic *self, struct spi_device *spi, struct spi_transfer *x)
+static int pic_spi_xfer(void *ctx, const void *tx, void *rx, size_t len)
 {
+  struct spi_device *spi = ctx;
+  struct spi_transfer x = {0};
   unsigned int settle = READ_ONCE(pic_settle_us);
 
-  lockdep_assert_held(&self->lock);
+  x.tx_buf = tx;
+  x.rx_buf = rx;
+  x.len = len;
+  x.word_delay.value = TRANSFER_DELAY_USECS;
+  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
+  x.delay.value = TRANSFER_DELAY_USECS;
+  x.delay.unit = SPI_DELAY_UNIT_USECS;
   while (settle) {
     unsigned int step = settle > 50 ? 50 : settle;
     udelay(step);
     settle -= step;
   }
-  return spi_sync_transfer(spi, x, 1);
+  return spi_sync_transfer(spi, &x, 1);
+}
+
+static void pic_bus_op_lock(void *ctx)
+{
+  struct pic *self = spi_get_drvdata(ctx);
+
+  mutex_lock(&self->lock);
+}
+
+static void pic_bus_op_unlock(void *ctx)
+{
+  struct pic *self = spi_get_drvdata(ctx);
+
+  mutex_unlock(&self->lock);
+}
+
+static int pic_bus_op_restore(void *ctx);
+
+static const struct pic_bus_ops pic_bus_ops = {
+  .lock = pic_bus_op_lock,
+  .unlock = pic_bus_op_unlock,
+  .xfer = pic_spi_xfer,
+  .restore = pic_bus_op_restore,
+};
+
+/* One transfer, under the lock, by the bus's rules (pic_bus_transfer):
+ * refused with -ESHUTDOWN once the bus is closed (pic_shutdown), and its
+ * output writes kept for a recovery to write again. */
+static int pic_transfer(struct pic *self, struct spi_device *spi, const void *tx, void *rx, size_t len)
+{
+  lockdep_assert_held(&self->lock);
+  return pic_bus_transfer(&self->bus, &pic_bus_ops, spi, tx, rx, len);
 }
 
 /**
@@ -96,22 +134,14 @@ static int pic_read_frames(struct spi_device *spi, enum pic_register reg,
                            struct pic_transaction rx[PIC_SINGLE_READ_FRAMES])
 {
   struct pic *self = spi_get_drvdata(spi);
-  struct spi_transfer x = {0};
+  const size_t len = PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction);
   int status;
-
-  x.len = PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction);
-  x.word_delay.value = TRANSFER_DELAY_USECS;
-  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
-  x.delay.value = TRANSFER_DELAY_USECS;
-  x.delay.unit = SPI_DELAY_UNIT_USECS;
-  x.tx_buf = self->txbuf;
-  x.rx_buf = self->rxbuf;
 
   mutex_lock(&self->lock);
   pic_frame_single_read(self->txbuf, reg);
-  self->rxbuf_size = x.len;
-  status = pic_transfer(self, spi, &x);
-  memcpy(rx, self->rxbuf, PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction));
+  self->rxbuf_size = len;
+  status = pic_transfer(self, spi, self->txbuf, self->rxbuf, len);
+  memcpy(rx, self->rxbuf, len);
   mutex_unlock(&self->lock);
   return status;
 }
@@ -131,18 +161,13 @@ int pic_read_one_register(struct spi_device *spi, enum pic_register reg)
 int pic_write_one_register(struct spi_device *spi, enum pic_register reg, pic_value new_value)
 {
   struct pic *self = spi_get_drvdata(spi);
-  struct spi_transfer x = {0};
+  size_t len = sizeof(struct pic_transaction);
+  void *rx = NULL;
   int ret;
 
-  x.len = sizeof(struct pic_transaction);
-  x.tx_buf = self->txbuf;
-  x.word_delay.value = TRANSFER_DELAY_USECS;
-  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
-  x.delay.value = TRANSFER_DELAY_USECS;
-  x.delay.unit = SPI_DELAY_UNIT_USECS;
 #if VERIFY_WRITES
-  x.len *= 2;
-  x.rx_buf = self->rxbuf;
+  len *= 2;
+  rx = self->rxbuf;
 #endif
 
   mutex_lock(&self->lock);
@@ -151,8 +176,8 @@ int pic_write_one_register(struct spi_device *spi, enum pic_register reg, pic_va
 #else
   pic_frame_write(&self->txbuf[0], reg, new_value);
 #endif
-  self->rxbuf_size = x.len;
-  ret = pic_transfer(self, spi, &x);
+  self->rxbuf_size = len;
+  ret = pic_transfer(self, spi, self->txbuf, rx, len);
 
 #if VERIFY_WRITES
   if (ret == 0) {
@@ -172,7 +197,7 @@ int pic_write_one_register(struct spi_device *spi, enum pic_register reg, pic_va
 int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg, enum pic_register last_reg, char *buf)
 {
   struct pic *self = spi_get_drvdata(spi);
-  struct spi_transfer x = {0};
+  size_t len;
   int ret;
   int num_regs;
   int i;
@@ -183,18 +208,12 @@ int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg,
   }
 
   num_regs = last_reg-first_reg+1;
-  x.len = sizeof(struct pic_transaction)*num_regs;
-  x.word_delay.value = TRANSFER_DELAY_USECS;
-  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
-  x.delay.value = TRANSFER_DELAY_USECS;
-  x.delay.unit = SPI_DELAY_UNIT_USECS;
-  x.tx_buf = self->txbuf;
-  x.rx_buf = self->rxbuf;
+  len = sizeof(struct pic_transaction)*num_regs;
 
   mutex_lock(&self->lock);
   pic_frame_read_range(self->txbuf, first_reg, num_regs);
-  self->rxbuf_size = x.len;
-  ret = pic_transfer(self, spi, &x);
+  self->rxbuf_size = len;
+  ret = pic_transfer(self, spi, self->txbuf, self->rxbuf, len);
   if (ret == 0) {
     for (i = 0; i < num_regs; i++) {
       *bptr++ = self->rxbuf[i].value;
@@ -205,14 +224,53 @@ int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg,
 }
 
 
+/* Under the lock: a write of @num_regs registers from @first_reg up with
+ * @values (not the transfer buffer), read back. 0, or a negative errno:
+ * -EIO when a register reads back another value. */
+static int pic_write_range_locked(struct pic *self, struct spi_device *spi, enum pic_register first_reg,
+                                  int num_regs, const pic_value *values)
+{
+  size_t len = sizeof(struct pic_transaction)*num_regs;
+  void *rx = NULL;
+  int ret;
+  int i;
+
+#if VERIFY_WRITES
+  len *= 2;
+  rx = self->rxbuf;
+#endif
+
+#if VERIFY_WRITES
+  pic_frame_verified_write(self->txbuf, first_reg, values, num_regs);
+#else
+  for (i = 0; i < num_regs; i++) {
+    pic_frame_write(&self->txbuf[i], first_reg+i, values[i]);
+  }
+#endif
+  self->rxbuf_size = len;
+  ret = pic_transfer(self, spi, self->txbuf, rx, len);
+#if VERIFY_WRITES
+  if (ret == 0) {
+    for (i = 0; i < num_regs; i++) {
+      pic_value expected = values[i];
+      pic_value actual = self->rxbuf[num_regs+i].value;
+      if (actual != expected) {
+        dev_err(&spi->dev, "attempted to write value %d to register %d but read back %d", expected, first_reg+i, actual);
+        ret = -EIO;
+        break;
+      }
+    }
+  }
+#endif
+  return ret;
+}
+
+
 int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg, enum pic_register last_reg, const char *buf, size_t count)
 {
   struct pic *self = spi_get_drvdata(spi);
-  struct spi_transfer x = {0};
   int ret;
   int num_regs;
-  int i;
-  pic_value *bptr = (pic_value *)buf;
 
   if (first_reg > last_reg) {
     return -EINVAL;
@@ -224,43 +282,63 @@ int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg
     return -EINVAL;
   }
 
-  x.len = sizeof(struct pic_transaction)*num_regs;
-  x.tx_buf = self->txbuf;
-  x.word_delay.value = TRANSFER_DELAY_USECS;
-  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
-  x.delay.value = TRANSFER_DELAY_USECS;
-  x.delay.unit = SPI_DELAY_UNIT_USECS;
-#if VERIFY_WRITES
-  x.len *= 2;
-  x.rx_buf = self->rxbuf;
-#endif
-
   mutex_lock(&self->lock);
-#if VERIFY_WRITES
-  pic_frame_verified_write(self->txbuf, first_reg, bptr, num_regs);
-#else
-  for (i = 0; i < num_regs; i++) {
-    pic_frame_write(&self->txbuf[i], first_reg+i, bptr[i]);
-  }
-#endif
-  self->rxbuf_size = x.len;
-  ret = pic_transfer(self, spi, &x);
-#if VERIFY_WRITES
-  if (ret == 0) {
-    bptr = (pic_value *)buf;
-    for (i = 0; i < num_regs; i++) {
-      pic_value expected = *bptr++;
-      pic_value actual = self->rxbuf[num_regs+i].value;
-      if (actual != expected) {
-        dev_err(&spi->dev, "attempted to write value %d to register %d but read back %d", expected, first_reg+i, actual);
-        ret = -EIO;
-        break;
-      }
-    }
-  }
-#endif
+  ret = pic_write_range_locked(self, spi, first_reg, num_regs, (const pic_value *)buf);
   mutex_unlock(&self->lock);
   return (ret == 0) ? count : ret;
+}
+
+
+/* Under the lock: every output written again with the value last sent to
+ * it (the bus's outputs), read back. 0, or a negative errno. */
+static int pic_restore_locked(struct pic *self, struct spi_device *spi)
+{
+  pic_value values[PIC_NUM_OUTPUT_REGISTERS];
+
+  pic_bus_outputs(&self->bus, values);
+  return pic_write_range_locked(self, spi, PIC_FIRST_OUTPUT_REGISTER, PIC_NUM_OUTPUT_REGISTERS, values);
+}
+
+/* The bus's restore (pic_bus_recover), under the lock. */
+static int pic_bus_op_restore(void *ctx)
+{
+  return pic_restore_locked(spi_get_drvdata(ctx), ctx);
+}
+
+
+/* Every output written again with the value last sent to it, as the
+ * sampler does once a PIC that stopped answering answers again (a reset of
+ * its own clears them). 0, or a negative errno, logged. */
+int pic_restore_outputs(struct spi_device *spi)
+{
+  struct pic *self = spi_get_drvdata(spi);
+  int ret;
+
+  mutex_lock(&self->lock);
+  ret = pic_restore_locked(self, spi);
+  mutex_unlock(&self->lock);
+  if (ret < 0) {
+    dev_warn(&spi->dev, "outputs not written again (%d)", ret);
+  }
+  return ret;
+}
+
+
+/* A recovery (pic_bus_recover): the resync, in the transfer buffers, and,
+ * once the ID reads, every output written again, under one hold of the
+ * lock. Returns the padding bytes sent (0: it was in step), or a negative
+ * errno; outputs that were not written again are logged. */
+int pic_recover(struct spi_device *spi)
+{
+  struct pic *self = spi_get_drvdata(spi);
+  int restored;
+  int pads = pic_bus_recover(&self->bus, &pic_bus_ops, spi, (uint8_t *)self->txbuf,
+                             (uint8_t *)self->rxbuf, &restored);
+
+  if (restored < 0) {
+    dev_warn(&spi->dev, "outputs not written again after the resync (%d)", restored);
+  }
+  return pads;
 }
 
 
@@ -280,24 +358,15 @@ int pic_copy_last_read_data(struct spi_device *spi, void *buf)
 int pic_write_data(struct spi_device *spi, const void *buf, size_t count)
 {
   struct pic *self = spi_get_drvdata(spi);
-  struct spi_transfer x = {0};
   int ret;
 
   if (count % sizeof(struct pic_transaction) != 0) { return -EINVAL; }
   if (count > MAX_REGISTERS_PER_TRANSFER*sizeof(struct pic_transaction)) { return -E2BIG; }
 
-  x.len = count;
-  x.word_delay.value = TRANSFER_DELAY_USECS;
-  x.word_delay.unit = SPI_DELAY_UNIT_USECS;
-  x.delay.value = TRANSFER_DELAY_USECS;
-  x.delay.unit = SPI_DELAY_UNIT_USECS;
-  x.tx_buf = self->txbuf;
-  x.rx_buf = self->rxbuf;
-
   mutex_lock(&self->lock);
   memcpy(self->txbuf, buf, count);
   self->rxbuf_size = count;
-  ret = pic_transfer(self, spi, &x);
+  ret = pic_transfer(self, spi, self->txbuf, self->rxbuf, count);
   pic_user_reply_take(self->user_rx, &self->user_rx_size, self->rxbuf, count, ret);
   mutex_unlock(&self->lock);
   return ret;
@@ -349,13 +418,18 @@ int pic_probe(struct spi_device *spi)
   self->rxbuf = &(self->txbuf[PIC_NUM_REGISTERS*2]);
   self->dev = &spi->dev;
   mutex_init(&self->lock);
+  /* The outputs as the probe leaves them, which a recovery writes again:
+   * the initial stepper currents, and each LED off until it is written. */
+  pic_bus_init(&self->bus, initial_values, sizeof(initial_values));
   spi_set_drvdata(spi, self);
   pic_sampler_init(spi);
 
-#if ENABLE_DEVICE_DETECTION
-  /* Detect the device. The frames are read here, not through
-   * pic_read_one_register, so a wrong ID word is named in the log: the
-   * single read answers only -EIO for it. */
+  /* Detect the device: register 0 must read the PIC's ID. The frames are
+   * read here, not through pic_read_one_register, so a wrong ID word is
+   * named in the log: the single read answers only -EIO for it. A PIC that
+   * keeps its power across a warm reboot can be out of step from a transfer
+   * the reset cut; without the ID the PIC is resynchronized (pic_recover),
+   * and only a PIC that does not come back fails the probe. */
   {
     struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
 
@@ -365,14 +439,18 @@ int pic_probe(struct spi_device *spi)
       goto failed_pic_detect;
     }
     if (!pic_reply_counts(rx[0].value)) {
-      dev_err(&spi->dev, "failed to detect device: returned ID %04hx (then %04hx), expected %04hx",
-              rx[0].value, rx[1].value, PIC_MAGIC_NUMBER);
-      ret = -ENODEV;
-      goto failed_pic_detect;
+      dev_warn(&spi->dev, "no ID: returned %04hx (then %04hx), expected %04hx; resynchronizing",
+               rx[0].value, rx[1].value, PIC_MAGIC_NUMBER);
+      ret = pic_recover(spi);
+      if (ret < 0) {
+        dev_err(&spi->dev, "failed to detect device: no ID after a resync (%d)", ret);
+        ret = -ENODEV;
+        goto failed_pic_detect;
+      }
+      dev_warn(&spi->dev, "back in step after %d padding byte(s)", ret);
     }
-    dev_dbg(&spi->dev, "found device, ID=%04hx", rx[0].value);
+    dev_dbg(&spi->dev, "found device, ID=%04hx", PIC_MAGIC_NUMBER);
   }
-#endif
 
   /* Register the LED devices */
   ret = pic_register_leds(spi);
@@ -433,4 +511,52 @@ void pic_remove(struct spi_device *spi)
   mutex_destroy(&self->lock);
   dev_info(&spi->dev, "%s: done", __func__);
   return;
+}
+
+
+/* pic_close's steps (pic_bus.h); ctx is the spi_device. */
+static void pic_close_op_stop_sampler(void *ctx)
+{
+  pic_sampler_stop(ctx);
+}
+
+static void pic_close_op_close_bus(void *ctx)
+{
+  struct pic *self = spi_get_drvdata(ctx);
+
+  pic_bus_close(&self->bus, &pic_bus_ops, ctx);
+}
+
+static void pic_close_op_flush_leds(void *ctx)
+{
+  struct pic *self = spi_get_drvdata(ctx);
+
+  if (self->led_wq) {
+    flush_workqueue(self->led_wq);
+  }
+}
+
+static const struct pic_close_ops pic_close_ops = {
+  .stop_sampler = pic_close_op_stop_sampler,
+  .close_bus = pic_close_op_close_bus,
+  .flush_leds = pic_close_op_flush_leds,
+};
+
+
+/**
+ * Halt, power-off and reboot (an orderly reboot and reboot -f alike; an
+ * emergency restart runs no shutdown): the sampler stops and the bus
+ * closes, so the reset that follows cannot cut a PIC transfer
+ * (pic_close). The PIC keeps its power across a warm reboot, and one cut
+ * part way through a transaction stays out of step with the SoC. The
+ * device stays bound; its outputs keep their values.
+ */
+void pic_shutdown(struct spi_device *spi)
+{
+  struct pic *self = spi_get_drvdata(spi);
+
+  if (!pic_enabled || !self) { return; }
+  dev_info(&spi->dev, "%s: started", __func__);
+  pic_close(&pic_close_ops, spi);
+  dev_info(&spi->dev, "%s: done", __func__);
 }

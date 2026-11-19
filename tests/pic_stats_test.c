@@ -15,7 +15,16 @@
  * readers' lock, the means text and the snapshot's bytes, and its start
  * and stop. And the PIC's frames (src/pic_frame.h): every read frame's
  * value bytes zero, a single register's read with register 0 in the same
- * transfer, and the rule its reply is judged by, the sampler's own.
+ * transfer, and the rule its reply is judged by, the sampler's own; the
+ * phase an out-of-step PIC shows, and the output writes a transfer
+ * carries. And the PIC's bus (src/pic_bus.h), against a faked PIC that
+ * decodes the bytes it is sent: a transfer refused once the bus is closed
+ * and its output writes taken before it goes out; the resync, in buffers
+ * that held writes (in step, one and two bytes out, garbage, a write it
+ * was part way through); a recovery that writes nothing to a PIC it did
+ * not bring back. And what the sampler does about a run of failed reads
+ * (reported once a run, recovered at most once a second, the failed reads
+ * readable), and the shutdown's order.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -28,6 +37,7 @@
 #include "pic_stats.h"
 #include "pic_sampler_policy.h"
 #include "pic_sampler_core.h"
+#include "pic_bus.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -258,6 +268,13 @@ struct fake {
   uint16_t ring[10 * 10 * 50];
   char steps[16];
   int nsteps;
+  /* The recovery: what a resync answers, and the calls and reports made. */
+  int resync_ret;
+  int n_resync;
+  int n_restore;
+  int rep[4];
+  int last_pads;
+  uint64_t last_failed;
 };
 
 static void f_step(struct fake *f, char c)
@@ -331,6 +348,27 @@ static void f_thread_stop(void *ctx)
   f_step(f, 'T');
 }
 
+static int f_resync(void *ctx)
+{
+  struct fake *f = ctx;
+  f->n_resync++;
+  return f->resync_ret;
+}
+
+static void f_restore(void *ctx)
+{
+  struct fake *f = ctx;
+  f->n_restore++;
+}
+
+static void f_report(void *ctx, enum pic_sampler_report what, int pads, uint64_t failed)
+{
+  struct fake *f = ctx;
+  f->rep[what]++;
+  f->last_pads = pads;
+  f->last_failed = failed;
+}
+
 static const struct pic_sampler_ops fake_ops = {
   .now = f_now,
   .read = f_read,
@@ -340,6 +378,9 @@ static const struct pic_sampler_ops fake_ops = {
   .free_ring = f_free_ring,
   .thread_start = f_thread_start,
   .thread_stop = f_thread_stop,
+  .resync = f_resync,
+  .restore = f_restore,
+  .report = f_report,
 };
 
 /* A sampler started at 50 Hz on the fake, whose transfer reads every
@@ -610,6 +651,588 @@ static void test_start_stop(void)
   CHECK(strcmp(f.steps, "TLUF") == 0 && f.running_at_free == 0 && !c.running && c.ring == NULL);
 }
 
+/* The phase a read of nine zero bytes shows (src/pic_frame.h): where two
+ * whole replies of the ID land, its low byte then its high byte, all four
+ * bytes. Whatever the PIC sends while it takes a command, no other phase
+ * shows. */
+static void test_phase(void)
+{
+  static const uint8_t step0[9] = { 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d };
+  static const uint8_t step1[9] = { 0x4d, 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d, 0x00, 0x53 };
+  static const uint8_t step2[9] = { 0x53, 0x4d, 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d, 0x00 };
+  /* the byte sent while a command is taken is the ID's low byte itself */
+  static const uint8_t lo_idle[9] = { 0x53, 0x53, 0x4d, 0x53, 0x53, 0x4d, 0x53, 0x53, 0x4d };
+  /* one whole reply only */
+  static const uint8_t once[9] = { 0x00, 0x53, 0x4d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+  /* the second reply's high byte wrong */
+  static const uint8_t hi2[9] = { 0x00, 0x53, 0x4d, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00 };
+  /* the first reply's low byte and the second's high byte, nothing between */
+  static const uint8_t split[9] = { 0x00, 0x53, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00 };
+  uint8_t flat[9];
+
+  CHECK(pic_frame_phase(step0) == 0);
+  CHECK(pic_frame_phase(step1) == 1);
+  CHECK(pic_frame_phase(step2) == 2);
+  CHECK(pic_frame_phase(lo_idle) == 0);
+  CHECK(pic_frame_phase(once) == -1);
+  CHECK(pic_frame_phase(hi2) == -1);
+  CHECK(pic_frame_phase(split) == -1);
+  memset(flat, 0, sizeof(flat));
+  CHECK(pic_frame_phase(flat) == -1);
+  memset(flat, 0xff, sizeof(flat));
+  CHECK(pic_frame_phase(flat) == -1);
+}
+
+/* The outputs a transfer sent (src/pic_frame.h): every write frame to an
+ * output register, and nothing else: no read (whatever its value bytes),
+ * no other register, no length that is not whole frames. */
+static void test_outputs(void)
+{
+  pic_value out[PIC_NUM_OUTPUT_REGISTERS + 2];
+  struct pic_transaction tx[4];
+  static const pic_value x_run = 135;
+  unsigned int i;
+  int kept = 1;
+
+  for (i = 0; i < PIC_NUM_OUTPUT_REGISTERS + 2; i++) {
+    out[i] = 0x1111;
+  }
+  /* a verified write: the write, then its read */
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &x_run, 1);
+  pic_outputs_take(out, tx, 2 * sizeof(tx[0]));
+  CHECK(out[0] == 135);
+  pic_frame_write(&tx[0], PIC_REG_BUTTON_LED3, 0x3ff);
+  pic_outputs_take(out, tx, sizeof(tx[0]));
+  CHECK(out[PIC_REG_BUTTON_LED3 - PIC_FIRST_OUTPUT_REGISTER] == 0x3ff);
+
+  /* a read of an output with value bytes set, a write past the outputs, a
+   * write to a sensor, a write to a register the PIC does not have (0x3b,
+   * a raw 0xf6) */
+  tx[0].cmd = REGISTER_READ_COMMAND(PIC_REG_STEP_DAC_Y);
+  tx[0].value = 0x0222;
+  pic_frame_write(&tx[1], PIC_REG_HV_ISENSE, 0x0bad);
+  pic_frame_write(&tx[2], PIC_REG_WATER_THERM1, 0x0bad);
+  tx[3].cmd = 0xf6;
+  tx[3].value = 0x0bad;
+  pic_outputs_take(out, tx, sizeof(tx));
+  /* a write frame with one byte more: not whole frames */
+  pic_frame_write(&tx[0], PIC_REG_STEP_DAC_Y, 0x0bad);
+  pic_outputs_take(out, tx, sizeof(tx[0]) + 1);
+  for (i = 1; i < PIC_NUM_OUTPUT_REGISTERS + 2; i++) {
+    if (i != PIC_REG_BUTTON_LED3 - PIC_FIRST_OUTPUT_REGISTER) {
+      kept &= out[i] == 0x1111;
+    }
+  }
+  CHECK(kept && out[0] == 135);
+}
+
+/* A PIC on its bus, as the bus's rules meet them (src/pic_bus.h). The PIC
+ * decodes the bytes it is actually sent: it counts them, three to a
+ * transaction, and answers a read of register r on the transaction's
+ * second and third bytes; while it takes a command it sends 0. A write's
+ * command and low byte come back as they went (nothing is loaded to send).
+ * The bus around it: the lock, the transfers (failing on request), the
+ * rewrite of the outputs, and the steps in the order taken. */
+struct fake_pic {
+  int pend;                 /* bytes of its transaction taken (0: a command is next) */
+  uint8_t cmd, lo, out1, out2;
+  pic_value regs[PIC_NUM_REGISTERS];
+  int garbage;              /* 1: answers 0xff to every byte and takes none */
+  size_t garbage_from;      /* answers 0xff to bytes garbage_from to garbage_to */
+  size_t garbage_to;        /* (counted from 1), taking none; 0: none */
+  int fail;                 /* a failing transfer's errno, after half its bytes went out */
+  int fail_at;              /* only that transfer fails (counted from 1); 0: every one */
+  size_t sent;
+  int xfers;
+  int phase_reads;
+  int writes;               /* writes the PIC carried out */
+  int host_writes;          /* write commands it took from a byte it was sent */
+  int nonzero;              /* bytes it was sent that were not zero */
+  struct pic_bus *bus;
+  int locked;
+  int closed_at_lock, closed_at_unlock;
+  int restore_ret;
+  int restores;
+  int restored_locked;
+  int pre_ret;
+  int pre_runs;
+  int pre_locked, closed_at_pre;
+  char steps[64];
+  int nsteps;
+};
+
+static void fp_step(struct fake_pic *p, char c)
+{
+  if (p->nsteps < (int)sizeof(p->steps) - 1) {
+    p->steps[p->nsteps++] = c;
+    p->steps[p->nsteps] = '\0';
+  }
+}
+
+static int fp_count(const struct fake_pic *p, char c)
+{
+  int i, n = 0;
+
+  for (i = 0; i < p->nsteps; i++) {
+    n += p->steps[i] == c;
+  }
+  return n;
+}
+
+static uint8_t fp_byte(struct fake_pic *p, uint8_t in)
+{
+  uint8_t out = 0;
+
+  p->sent++;
+  p->nonzero += in != 0;
+  if (p->garbage || (p->garbage_from && p->sent >= p->garbage_from && p->sent <= p->garbage_to)) {
+    return 0xff;
+  }
+  switch (p->pend) {
+  case 0:
+    p->cmd = in;
+    if (in & 0x80) {
+      p->host_writes++;
+      p->out1 = in;
+    } else {
+      pic_value v = (in >> 1) < PIC_NUM_REGISTERS ? p->regs[in >> 1] : 0;
+      p->out1 = (uint8_t)(v & 0xff);
+      p->out2 = (uint8_t)(v >> 8);
+    }
+    p->pend = 1;
+    break;
+  case 1:
+    out = p->out1;
+    p->lo = in;
+    if (p->cmd & 0x80) {
+      p->out2 = in;
+    }
+    p->pend = 2;
+    break;
+  default:
+    out = p->out2;
+    if (p->cmd & 0x80) {
+      unsigned int reg = (p->cmd & 0x7f) >> 1;
+      if (reg < PIC_NUM_REGISTERS) {
+        p->regs[reg] = (pic_value)(p->lo | in << 8);
+      }
+      p->writes++;
+    }
+    p->pend = 0;
+    break;
+  }
+  return out;
+}
+
+static void fp_lock(void *ctx)
+{
+  struct fake_pic *p = ctx;
+  p->locked = 1;
+  p->closed_at_lock = p->bus ? p->bus->closed : 0;
+  fp_step(p, 'L');
+}
+
+static void fp_unlock(void *ctx)
+{
+  struct fake_pic *p = ctx;
+  p->locked = 0;
+  p->closed_at_unlock = p->bus ? p->bus->closed : 0;
+  fp_step(p, 'U');
+}
+
+static int fp_xfer(void *ctx, const void *tx, void *rx, size_t len)
+{
+  struct fake_pic *p = ctx;
+  const uint8_t *t = tx;
+  uint8_t *r = rx;
+  size_t i;
+
+  p->xfers++;
+  fp_step(p, 'X');
+  if (p->fail && (p->fail_at == 0 || p->xfers == p->fail_at)) {
+    /* part of it goes out before the error */
+    for (i = 0; i < len / 2; i++) {
+      fp_byte(p, t ? t[i] : 0);
+    }
+    return p->fail;
+  }
+  if (len == PIC_PHASE_READ_BYTES) {
+    p->phase_reads++;
+  }
+  for (i = 0; i < len; i++) {
+    uint8_t out = fp_byte(p, t ? t[i] : 0);
+    if (r) {
+      r[i] = out;
+    }
+  }
+  return 0;
+}
+
+static int fp_restore(void *ctx)
+{
+  struct fake_pic *p = ctx;
+  p->restores++;
+  p->restored_locked = p->locked;
+  fp_step(p, 'R');
+  return p->restore_ret;
+}
+
+static const struct pic_bus_ops fp_ops = {
+  .lock = fp_lock,
+  .unlock = fp_unlock,
+  .xfer = fp_xfer,
+  .restore = fp_restore,
+};
+
+static int fp_pre(void *ctx)
+{
+  struct fake_pic *p = ctx;
+  p->pre_runs++;
+  p->pre_locked = p->locked;
+  p->closed_at_pre = p->bus->closed;
+  fp_step(p, 'P');
+  return p->pre_ret;
+}
+
+/* The same bus with a pre-close op. */
+static const struct pic_bus_ops fp_ops_pre = {
+  .lock = fp_lock,
+  .unlock = fp_unlock,
+  .xfer = fp_xfer,
+  .restore = fp_restore,
+  .pre_close = fp_pre,
+};
+
+/* A fake PIC @pend bytes into a transaction whose command was @cmd, on the
+ * open bus @b. */
+static void fp_up(struct fake_pic *p, struct pic_bus *b, int pend, uint8_t cmd)
+{
+  unsigned int r;
+
+  memset(p, 0, sizeof(*p));
+  memset(b, 0, sizeof(*b));
+  p->bus = b;
+  p->regs[0] = PIC_MAGIC_NUMBER;
+  for (r = 1; r < PIC_NUM_REGISTERS; r++) {
+    p->regs[r] = (pic_value)(100 * r + 7);
+  }
+  p->pend = pend;
+  p->cmd = cmd;
+  if (!(cmd & 0x80) && (cmd >> 1) < PIC_NUM_REGISTERS) {
+    /* a read under way has its reply loaded */
+    p->out1 = (uint8_t)(p->regs[cmd >> 1] & 0xff);
+    p->out2 = (uint8_t)(p->regs[cmd >> 1] >> 8);
+  }
+}
+
+/* Whether a single read of register 0 now reads the ID in both frames. */
+static int fp_in_step(struct fake_pic *p)
+{
+  uint8_t tx[PIC_SINGLE_READ_FRAMES * PIC_FRAME_BYTES] = { 0 };
+  uint8_t rx[PIC_SINGLE_READ_FRAMES * PIC_FRAME_BYTES];
+
+  return fp_xfer(p, tx, rx, sizeof(tx)) == 0 && pic_frame_id_twice(rx);
+}
+
+/* Buffers as the driver hands them to a resync: the transfer buffer still
+ * holds the last frames sent, here writes, every byte with its top bit
+ * set. */
+static void fp_buffers(uint8_t *tx, uint8_t *rx)
+{
+  static const uint8_t last[3] = { REGISTER_WRITE_COMMAND(PIC_REG_LID_LED), 0x94, 0x92 };
+  unsigned int i;
+
+  for (i = 0; i < PIC_PHASE_READ_BYTES; i++) {
+    tx[i] = last[i % 3];
+    rx[i] = 0xee;
+  }
+}
+
+static int fp_resync(struct fake_pic *p, struct pic_bus *b)
+{
+  uint8_t tx[PIC_PHASE_READ_BYTES], rx[PIC_PHASE_READ_BYTES];
+
+  fp_buffers(tx, rx);
+  return pic_resync(b, &fp_ops, p, tx, rx);
+}
+
+/* The bus (src/pic_bus.h). The probe's bus: open, no resync, the outputs
+ * its writes carry and every other one 0; the outputs read back as kept. A
+ * transfer's output writes are taken before it goes out, a failed one's
+ * included, since part of it may have landed. The close sets the flag
+ * under the lock; a pre-close op runs in the same hold, before the flag,
+ * and the flag is set even when the op fails. A closed bus sends nothing
+ * and takes nothing. */
+static void test_bus(void)
+{
+  struct fake_pic p;
+  struct pic_bus b;
+  struct pic_transaction tx[2];
+  uint8_t rx[sizeof(tx)];
+  pic_value got[PIC_NUM_OUTPUT_REGISTERS];
+  static const pic_value x_run = 135, zero = 0;
+  static const pic_value probe[PIC_NUM_OUTPUT_REGISTERS] = { 33, 5, 0, 0, 0, 0 };
+  int xfers;
+
+  fp_up(&p, &b, 0, 0);
+  memset(&b, 0x5a, sizeof(b));
+  pic_frame_write(&tx[0], PIC_REG_STEP_DAC_X, 33);
+  pic_frame_write(&tx[1], PIC_REG_STEP_DAC_Y, 5);
+  pic_bus_init(&b, tx, sizeof(tx));
+  memset(got, 0x5a, sizeof(got));
+  pic_bus_outputs(&b, got);
+  CHECK(!b.closed && pic_bus_resyncs(&b) == 0 && memcmp(got, probe, sizeof(got)) == 0);
+
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &x_run, 1);
+  CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == 0 && p.xfers == 1);
+  CHECK(b.outputs[0] == 135 && p.regs[PIC_REG_STEP_DAC_X] == 135);
+  p.fail = -110;
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &zero, 1);
+  CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == -110 && b.outputs[0] == 0);
+
+  p.fail = 0;
+  CHECK(pic_bus_close(&b, &fp_ops, &p) == 0);
+  CHECK(b.closed && p.closed_at_lock == 0 && p.closed_at_unlock == 1);
+  xfers = p.xfers;
+  pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &x_run, 1);
+  CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == -ESHUTDOWN);
+  CHECK(p.xfers == xfers && b.outputs[0] == 0);
+
+  /* a pre-close op that fails */
+  fp_up(&p, &b, 0, 0);
+  p.pre_ret = -5;
+  CHECK(pic_bus_close(&b, &fp_ops_pre, &p) == -5 && b.closed && strcmp(p.steps, "LPU") == 0);
+  CHECK(p.pre_runs == 1 && p.pre_locked && p.closed_at_pre == 0);
+}
+
+/* The resync (src/pic_bus.h), handed a transfer buffer that holds writes:
+ * every byte it sends is zero, so no byte sent is taken as a write. A PIC
+ * in step is left as it is; one or two bytes out of step it gets that many
+ * zero bytes and is in step again. A write it was part way through
+ * completes with zero bytes: as zero after only its command, as its low
+ * byte after that too. A PIC that shows no phase gets nothing but the
+ * phase reads, two of them, and is refused; a phase with no ID after it is
+ * refused, and so is an ID read whose first frame is garbage; a phase that
+ * shows only on the second try is taken; padding on both tries is counted
+ * whole. A transfer's error ends it at once, and a closed bus sends
+ * nothing. */
+static void test_resync(void)
+{
+  struct fake_pic p;
+  struct pic_bus b;
+
+  fp_up(&p, &b, 0, 0);
+  CHECK(fp_resync(&p, &b) == 0 && p.sent == 15 && p.nonzero == 0 && p.host_writes == 0 && fp_in_step(&p));
+  fp_up(&p, &b, 2, REGISTER_READ_COMMAND(PIC_REG_LID_LED));
+  CHECK(fp_resync(&p, &b) == 1 && p.nonzero == 0 && fp_in_step(&p) && p.writes == 0 && p.host_writes == 0);
+  fp_up(&p, &b, 1, REGISTER_READ_COMMAND(PIC_REG_LID_LED));
+  CHECK(fp_resync(&p, &b) == 2 && p.nonzero == 0 && fp_in_step(&p) && p.writes == 0 && p.host_writes == 0);
+  /* a write of the X current cut after its command: it lands as zero */
+  fp_up(&p, &b, 1, REGISTER_WRITE_COMMAND(PIC_REG_STEP_DAC_X));
+  CHECK(fp_resync(&p, &b) == 2 && p.nonzero == 0 && fp_in_step(&p));
+  CHECK(p.writes == 1 && p.regs[PIC_REG_STEP_DAC_X] == 0 && p.host_writes == 0);
+  /* cut after its low byte (135): it lands as that byte, no more */
+  fp_up(&p, &b, 2, REGISTER_WRITE_COMMAND(PIC_REG_STEP_DAC_X));
+  p.lo = 0x87;
+  CHECK(fp_resync(&p, &b) == 1 && p.nonzero == 0 && fp_in_step(&p));
+  CHECK(p.writes == 1 && p.regs[PIC_REG_STEP_DAC_X] == 0x87 && p.host_writes == 0);
+
+  fp_up(&p, &b, 2, 0);
+  p.garbage = 1;
+  CHECK(fp_resync(&p, &b) == -ENODEV && p.phase_reads == 2 && p.sent == 18);
+  /* the phase shows, then the second frame of the ID read is garbage */
+  fp_up(&p, &b, 0, 0);
+  p.garbage_from = 13;
+  p.garbage_to = (size_t)-1;
+  CHECK(fp_resync(&p, &b) == -ENODEV && p.phase_reads == 2);
+  /* in step, the first frame of the ID read garbage and the second the ID:
+   * not taken; the second try reads both */
+  fp_up(&p, &b, 0, 0);
+  p.garbage_from = PIC_PHASE_READ_BYTES + 1;
+  p.garbage_to = PIC_PHASE_READ_BYTES + PIC_FRAME_BYTES;
+  CHECK(fp_resync(&p, &b) == 0 && p.phase_reads == 2 && fp_in_step(&p));
+  /* garbage for the first phase read only, one byte out of step */
+  fp_up(&p, &b, 2, 0);
+  p.garbage_from = 1;
+  p.garbage_to = PIC_PHASE_READ_BYTES;
+  CHECK(fp_resync(&p, &b) == 1 && p.phase_reads == 2 && fp_in_step(&p));
+  /* one byte out: padded on the first try; the PIC misses two bytes of its
+   * ID read, which leaves it two bytes out, and the second try pads those:
+   * every padding byte is counted */
+  fp_up(&p, &b, 2, 0);
+  p.garbage_from = PIC_PHASE_READ_BYTES + 2;
+  p.garbage_to = PIC_PHASE_READ_BYTES + 3;
+  CHECK(fp_resync(&p, &b) == 3 && p.phase_reads == 2 && p.nonzero == 0 && fp_in_step(&p));
+
+  fp_up(&p, &b, 2, 0);
+  p.fail = -110;
+  CHECK(fp_resync(&p, &b) == -110 && p.xfers == 1);
+  fp_up(&p, &b, 2, 0);
+  b.closed = 1;
+  CHECK(fp_resync(&p, &b) == -ESHUTDOWN && p.xfers == 0 && p.sent == 0);
+}
+
+/* A recovery (src/pic_bus.h), under one hold of the lock. A PIC the resync
+ * does not bring back gets no write: refused after garbage, after a
+ * transfer that failed in its phase read, padding or ID read, or after
+ * padding with no ID read behind it. One brought back gets every output
+ * written again under the same hold, and a resync with padding is
+ * counted; one found in step is not counted, and a rewrite that fails is
+ * answered. */
+static void test_recover_core(void)
+{
+  struct fake_pic p;
+  struct pic_bus b;
+  uint8_t tx[PIC_PHASE_READ_BYTES], rx[PIC_PHASE_READ_BYTES];
+  int restored, k;
+
+  fp_up(&p, &b, 2, 0);
+  p.garbage = 1;
+  fp_buffers(tx, rx);
+  restored = 99;
+  CHECK(pic_bus_recover(&b, &fp_ops, &p, tx, rx, &restored) == -ENODEV);
+  CHECK(p.restores == 0 && restored == 0 && b.resyncs == 0 && !p.locked);
+  /* one byte out, and its phase read (1), padding (2) or ID read (3) fails
+   * after part of it went out: that error, and no write */
+  for (k = 1; k <= 3; k++) {
+    fp_up(&p, &b, 2, 0);
+    p.fail = -110;
+    p.fail_at = k;
+    fp_buffers(tx, rx);
+    CHECK(pic_bus_recover(&b, &fp_ops, &p, tx, rx, &restored) == -110);
+    CHECK(p.restores == 0 && pic_bus_resyncs(&b) == 0 && p.host_writes == 0 && !p.locked);
+  }
+  /* one byte out, padded on the first try, then garbage from its ID read
+   * on: refused, and no write */
+  fp_up(&p, &b, 2, 0);
+  p.garbage_from = PIC_PHASE_READ_BYTES + 2;
+  p.garbage_to = (size_t)-1;
+  fp_buffers(tx, rx);
+  CHECK(pic_bus_recover(&b, &fp_ops, &p, tx, rx, &restored) == -ENODEV);
+  CHECK(p.restores == 0 && pic_bus_resyncs(&b) == 0);
+
+  fp_up(&p, &b, 2, 0);
+  fp_buffers(tx, rx);
+  CHECK(pic_bus_recover(&b, &fp_ops, &p, tx, rx, &restored) == 1 && restored == 0);
+  CHECK(p.restores == 1 && p.restored_locked && b.resyncs == 1);
+  CHECK(fp_count(&p, 'L') == 1 && fp_count(&p, 'U') == 1 && p.steps[0] == 'L' &&
+        p.steps[p.nsteps - 1] == 'U' && fp_in_step(&p));
+
+  fp_up(&p, &b, 0, 0);
+  p.restore_ret = -5;
+  fp_buffers(tx, rx);
+  CHECK(pic_bus_recover(&b, &fp_ops, &p, tx, rx, &restored) == 0 && restored == -5);
+  CHECK(p.restores == 1 && b.resyncs == 0);
+}
+
+/* A run of failed reads (src/pic_sampler_core.h). A PIC gone from the
+ * start: reported once, a resync at once and then once a second, the
+ * failed resync reported once, and the failed reads readable while the
+ * means refuse. Answering again with no resync, the run ends once a
+ * recovery is due, the outputs written again, reported once. A second run
+ * is reported again, its failed resync too, and its count starts over. A
+ * PIC a resync brings back, or finds in step: the run ends at the resync,
+ * reported with its padding, and the good reads after it call for
+ * nothing. */
+static void test_recover(void)
+{
+  struct fake f;
+  struct pic_sampler_core c;
+  struct pic_sampler_means m;
+  int i;
+
+  fake_up(&f, &c);
+  f.clock = 1000 * MS;
+  f.regs[0] = 0;
+  f.resync_ret = -ENODEV;
+  for (i = 0; i < 125; i++) {                 /* 1000 ms to 3480 ms */
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+    f.clock += 20 * MS;
+  }
+  CHECK(f.rep[PIC_REPORT_LOST] == 1 && f.rep[PIC_REPORT_RESYNC_FAILED] == 1);
+  CHECK(f.n_resync == 3);                     /* at 1000, 2000 and 3000 ms */
+  CHECK(pic_sampler_means_read(&c, &fake_ops, &f, &m) == -1);
+  CHECK(pic_sampler_errors_read(&c, &fake_ops, &f) == 125);
+
+  f.regs[0] = PIC_MAGIC_NUMBER;
+  for (i = 0; i < 25; i++) {                  /* 3500 ms to 3980 ms */
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
+    f.clock += 20 * MS;
+  }
+  CHECK(f.n_restore == 0 && f.rep[PIC_REPORT_BACK] == 0);
+  for (i = 0; i < 25; i++) {                  /* 4000 ms to 4480 ms */
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
+    f.clock += 20 * MS;
+  }
+  CHECK(f.n_restore == 1 && f.rep[PIC_REPORT_BACK] == 1 && f.last_failed == 125);
+  CHECK(f.n_resync == 3 && f.rep[PIC_REPORT_LOST] == 1);
+
+  /* a second run from 4500 ms: its first resync is due at 5000 ms and
+   * fails; the one at 6000 ms brings the PIC back after 76 failed reads */
+  f.regs[0] = 0;
+  for (i = 0; i < 50; i++) {                  /* 4500 ms to 5480 ms */
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+    f.clock += 20 * MS;
+  }
+  CHECK(f.rep[PIC_REPORT_LOST] == 2 && f.rep[PIC_REPORT_RESYNC_FAILED] == 2 && f.n_resync == 4);
+  f.resync_ret = 2;
+  for (i = 0; i < 26; i++) {                  /* 5500 ms to 6000 ms */
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+    f.clock += 20 * MS;
+  }
+  CHECK(f.rep[PIC_REPORT_RESYNCED] == 1 && f.last_pads == 2 && f.last_failed == 76);
+  CHECK(pic_sampler_errors_read(&c, &fake_ops, &f) == 201);
+
+  /* a resync that finds the PIC in step, no padding, ends the run too */
+  fake_up(&f, &c);
+  f.clock = 1000 * MS;
+  f.regs[0] = 0;
+  f.resync_ret = 0;
+  CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+  CHECK(f.rep[PIC_REPORT_RESYNCED] == 1 && f.last_pads == 0 && f.rep[PIC_REPORT_RESYNC_FAILED] == 0);
+  f.regs[0] = PIC_MAGIC_NUMBER;
+  for (i = 0; i < 100; i++) {
+    f.clock += 20 * MS;
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
+  }
+  CHECK(f.n_restore == 0 && f.rep[PIC_REPORT_BACK] == 0);
+
+  fake_up(&f, &c);
+  f.clock = 1000 * MS;
+  f.regs[0] = 0x5300;
+  f.resync_ret = 1;
+  CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+  CHECK(f.n_resync == 1 && f.rep[PIC_REPORT_RESYNCED] == 1 && f.last_pads == 1 && f.last_failed == 1);
+  f.regs[0] = PIC_MAGIC_NUMBER;
+  for (i = 0; i < 100; i++) {
+    f.clock += 20 * MS;
+    CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
+  }
+  CHECK(f.n_restore == 0 && f.rep[PIC_REPORT_BACK] == 0 && f.rep[PIC_REPORT_LOST] == 1);
+}
+
+/* The shutdown's order (src/pic_bus.h): the sampler stopped, then the bus
+ * closed, then the LED queue flushed. */
+static void close_step(void *ctx, char c)
+{
+  char *s = ctx;
+  size_t n = strlen(s);
+  s[n] = c;
+  s[n + 1] = '\0';
+}
+static void c_stop(void *ctx) { close_step(ctx, 'S'); }
+static void c_close(void *ctx) { close_step(ctx, 'C'); }
+static void c_flush(void *ctx) { close_step(ctx, 'F'); }
+
+static void test_close(void)
+{
+  static const struct pic_close_ops ops = { .stop_sampler = c_stop, .close_bus = c_close, .flush_leds = c_flush };
+  char steps[8] = "";
+
+  pic_close(&ops, steps);
+  CHECK(strcmp(steps, "SCF") == 0);
+}
+
 int main(void)
 {
   test_partial();
@@ -629,6 +1252,13 @@ int main(void)
   test_means_text();
   test_snapshot();
   test_start_stop();
+  test_phase();
+  test_outputs();
+  test_bus();
+  test_resync();
+  test_recover_core();
+  test_recover();
+  test_close();
   if (failures) {
     fprintf(stderr, "pic_stats_test: %d failure(s)\n", failures);
     return 1;

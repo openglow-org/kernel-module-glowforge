@@ -121,6 +121,7 @@ MODULE_DEVICE_TABLE(spi, pic_spi_ids);
 static struct spi_driver pic_driver = {
   .probe =  pic_probe,
   .remove = pic_remove,
+  .shutdown = pic_shutdown,
   .id_table = pic_spi_ids,
   .driver = {
     .name =   "glowforge_pic",
