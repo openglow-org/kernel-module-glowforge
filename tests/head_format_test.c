@@ -14,7 +14,10 @@
  * mark first, so a writer waiting at any step is refused; every step tried
  * and the first failing step's error returned. The safe state takes no
  * mark, so it runs its steps after the shutdown's as well (teardown_lint
- * holds head_make_safe to that one call).
+ * holds head_make_safe to that one call). The level, on/off and laser
+ * latch writes (src/attr_parse.h): a level is 0 to 1023 read whole, an
+ * on/off is exactly 0 or 1, and a latch unlocks on 0 alone, any other text
+ * locking it.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -26,6 +29,7 @@
  */
 #include "head_format.h"
 #include "head_safe.h"
+#include "attr_parse.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -154,8 +158,68 @@ static void test_safe_sequences(void)
   CHECK(head_safe_shutdown(&h_ops, NULL, &h_mark) == -EREMOTEIO && strcmp(hs, "(SZLU)") == 0);
 }
 
+/* A level attribute takes 0 to 1023, read whole by the 16-bit parser: a
+ * value past 16 bits is refused, never stored modulo 65536 (66559 would
+ * be 1023, 65556 would be 20), and a refusal stores nothing. */
+static void test_level(void)
+{
+  uint16_t v = 7;
+
+  CHECK(attr_parse_level("0", 1, &v) == 0 && v == 0);
+  CHECK(attr_parse_level("1023\n", 5, &v) == 0 && v == 1023);
+  v = 7;
+  CHECK(attr_parse_level("1024", 4, &v) == -EINVAL && v == 7);
+  CHECK(attr_parse_level("66559", 5, &v) != 0 && v == 7);
+  CHECK(attr_parse_level("65556", 5, &v) != 0 && v == 7);
+  CHECK(attr_parse_level("12abc", 5, &v) != 0 && v == 7);
+  CHECK(attr_parse_level("", 0, &v) == -EINVAL && v == 7);
+  /* a run of levels written together takes the same limit */
+  {
+    const uint16_t ok[3] = { 0, 1023, 5 };
+    const uint16_t over[3] = { 0, 1024, 5 };
+    CHECK(attr_levels_errno(ok, 3) == 0);
+    CHECK(attr_levels_errno(over, 3) == -EINVAL);
+    CHECK(attr_levels_errno(over, 1) == 0);
+  }
+}
+
+/* An on/off attribute takes 0 or 1, one trailing newline at most. */
+static void test_bit(void)
+{
+  int on = 7;
+
+  CHECK(attr_parse_bit("1", 1, &on) == 0 && on == 1);
+  CHECK(attr_parse_bit("0\n", 2, &on) == 0 && on == 0);
+  on = 7;
+  CHECK(attr_parse_bit("10", 2, &on) == -EINVAL && on == 7);
+  CHECK(attr_parse_bit("1abc", 4, &on) == -EINVAL && on == 7);
+  CHECK(attr_parse_bit("01", 2, &on) == -EINVAL && on == 7);
+  CHECK(attr_parse_bit("1\n\n", 3, &on) == -EINVAL && on == 7);
+  CHECK(attr_parse_bit("x", 1, &on) == -EINVAL && on == 7);
+  CHECK(attr_parse_bit("", 0, &on) == -EINVAL && on == 7);
+}
+
+/* A laser latch unlocks on "0" alone, one trailing newline at most, and
+ * locks on "1"; any other text locks it and is refused. */
+static void test_latch(void)
+{
+  int lock = 7;
+
+  CHECK(attr_parse_latch("0\n", 2, &lock) == 0 && lock == 0);
+  CHECK(attr_parse_latch("1", 1, &lock) == 0 && lock == 1);
+  lock = 0;
+  CHECK(attr_parse_latch("01", 2, &lock) == -EINVAL && lock == 1);
+  lock = 0;
+  CHECK(attr_parse_latch("0x1", 3, &lock) == -EINVAL && lock == 1);
+  lock = 0;
+  CHECK(attr_parse_latch("", 0, &lock) == -EINVAL && lock == 1);
+}
+
 int main(void)
 {
+  test_level();
+  test_bit();
+  test_latch();
   test_safe_asked();
   test_write_refused();
   test_safe_sequences();

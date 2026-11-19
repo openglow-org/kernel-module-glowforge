@@ -23,6 +23,8 @@
 
 #include "pic_private.h"
 #include "pic_user_reply.h"
+#include "attr_parse.h"
+#include "pic_sampler_policy.h"
 #include "uapi/glowforge.h"
 #include "notifiers.h"
 #include <linux/delay.h>
@@ -283,6 +285,12 @@ int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg
     dev_err(&spi->dev, "%d bytes required to write %d registers, but received %d", num_regs*sizeof(pic_value), num_regs, count);
     return -EINVAL;
   }
+  /* Every output is a 10-bit DAC or PWM value: the one limit, whatever
+   * writes the range (attr_parse.h). */
+  ret = attr_levels_errno((const pic_value *)buf, num_regs);
+  if (ret) {
+    return ret;
+  }
 
   mutex_lock(&self->lock);
   ret = pic_write_range_locked(self, spi, first_reg, num_regs, (const pic_value *)buf);
@@ -389,10 +397,10 @@ int pic_write_data(struct spi_device *spi, const void *buf, size_t count)
 /* Deadman switch trip notification */
 static void pic_make_safe(struct spi_device *spi)
 {
-  /* Zero out everything */
+  /* Every output zero, then an info line, below the boot's console level */
   static pic_value zeros[PIC_NUM_OUTPUT_REGISTERS] = {0};
   pic_write_register_range(spi, PIC_FIRST_OUTPUT_REGISTER, PIC_LAST_OUTPUT_REGISTER, (char *)zeros, sizeof(zeros));
-  dev_err(&spi->dev, "making safe");
+  dev_info(&spi->dev, "making safe");
 }
 
 
@@ -411,6 +419,11 @@ int pic_probe(struct spi_device *spi)
   int ret;
   if (!pic_enabled) { dev_info(&spi->dev, "%s: disabled, skipping", __func__); return 0; }
   dev_info(&spi->dev, "%s: started", __func__);
+  /* The settle before every transaction, held before the first one
+   * (pic_settle_take), as every write of the parameter is
+   * (pic_settle_set): a value past the bound would stall every PIC reader
+   * with the bus lock held. */
+  pic_settle_take(&pic_settle_us);
   dev_info(&spi->dev, "SPI bus %hd, cs %hhd, %d Hz, %d bits/word, mode 0x%hx",
     spi->controller->bus_num,
     spi_get_chipselect(spi, 0),

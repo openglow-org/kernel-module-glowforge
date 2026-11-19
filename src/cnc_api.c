@@ -23,6 +23,7 @@
 
 #include <linux/bitops.h>
 #include <linux/filelock.h>
+#include "attr_parse.h"
 #include "cnc_private.h"
 #include "device_attr.h"
 #include "notifiers.h"
@@ -30,10 +31,11 @@
 
 #pragma mark - Character device fops
 
-/* miscdevice sets filp's private_data pointer to itself. The driver data
- * is gone once the driver is unbound while a holder keeps the file open
- * (forgectrl holds it for its lifetime): every fop checks for that before
- * touching it, and answers -ENODEV. */
+/* miscdevice sets filp's private_data pointer to itself. The driver cannot
+ * be unbound by hand (suppress_bind_attrs, glowforge.c) and an open file
+ * holds the module (the fops' owner), so the driver data outlives every open
+ * file, except when root unbinds a driver this one depends on: its data is
+ * then freed under the open file. No probe, no data: -ENODEV. */
 #define DEV_SELF_FROM_FILP(filp) \
   struct device *dev = ((struct miscdevice *)filp->private_data)->parent; \
   struct cnc *self = dev_get_drvdata(dev); \
@@ -47,8 +49,20 @@ static int pulsedev_open(struct inode *inode, struct file *filp)
     return -EBUSY;
   }
   /* A fresh open must not inherit the previous holder's armed dead man's
-   * switch; the new holder arms its own with flock(LOCK_EX). */
+   * switch; the new holder arms its own with flock(LOCK_EX). Nor the
+   * stepper faults it told the driver to ignore, nor, unless a run is in
+   * flight (cnc_open_resets_run_settings), its streaming flag: the new
+   * holder starts with no fault ignored and a run that ends at its last
+   * byte. The motor lock carries over: a holder that locks the motors
+   * before its open (the kernel drills lock every motor so that nothing
+   * moves) keeps them locked. */
   self->deadman_switch_active = false;
+  self->ignored_faults = 0;
+  spin_lock_bh(&self->status_lock);
+  if (cnc_open_resets_run_settings(self->status.state, self->start.claimed)) {
+    self->status.streaming = false;
+  }
+  spin_unlock_bh(&self->status_lock);
   dev_info(dev, PULSE_DEVICE_PATH " opened");
   return 0;
 }
@@ -57,16 +71,15 @@ static int pulsedev_open(struct inode *inode, struct file *filp)
 static int pulsedev_close(struct inode *inode, struct file *filp)
 {
   DEV_SELF_FROM_FILP(filp);
-  /* If the driver is running, and the deadman switch is active, */
-  /* halt the driver */
+  /* If the deadman switch is active, halt the driver. The halt and the
+   * latch relock come first, then the dead-man chain (its handlers log
+   * below the console's level), the log lines last: a line at the console's
+   * level prints on the serial console in this context, milliseconds a
+   * line, and a lit run would play on through a line written ahead of the
+   * halt. The lines say what was read before the halt. */
   enum cnc_state st = cnc_state(self);
-  dev_info(dev, PULSE_DEVICE_PATH " closed, driver state is '%s', dms is %s",
-    cnc_string_for_state(st),
-    (self->deadman_switch_active) ? "active" : "inactive");
-  if (self->deadman_switch_active) {
-    if (st == STATE_RUNNING) {
-      dev_warn(dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
-    }
+  bool armed = self->deadman_switch_active;
+  if (armed) {
     /* Halt, not disable: dropping the 40 V rail is exactly the fast
      * off/on bounce that can wedge the stepper drivers, and crash
      * recovery must not be left in the state most likely to need the
@@ -74,11 +87,16 @@ static int pulsedev_close(struct inode *inode, struct file *filp)
      * is a stop request in every state: a run start in flight on another
      * path (a sysfs write) is refused at its commit. */
     cnc_halt(self);
-    if (st == STATE_RUNNING) {
-      dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
-    }
   }
   cnc_laser_latch_close(self); /* every holder locks on the final close */
+  if (armed && st == STATE_RUNNING) {
+    dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
+  }
+  dev_info(dev, PULSE_DEVICE_PATH " closed, driver state is '%s', dms is %s",
+    cnc_string_for_state(st), armed ? "active" : "inactive");
+  if (armed && st == STATE_RUNNING) {
+    dev_warn(dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
+  }
   clear_bit(0, &self->pulsedev_in_use);
   return 0;
 }
@@ -226,6 +244,9 @@ static ssize_t motor_lock_store(struct device *dev, struct device_attribute *att
   unsigned long new_value;
   int ret = kstrtoul(buf, 10, &new_value);
   if (ret) { return ret; }
+  /* 0 to 15, the two Y motors together (cnc_motor_lock_errno). */
+  ret = cnc_motor_lock_errno(new_value);
+  if (ret) { return ret; }
   ret = cnc_set_motor_lock(self, new_value);
   return (ret == 0) ? count : ret;
 }
@@ -240,10 +261,14 @@ static ssize_t position_show(struct device *dev, struct device_attribute *attr, 
 }
 
 
+/* The bytes a write may add now. A head sync that fails is answered with
+ * its error, never with a count from a stale play position. */
 static ssize_t free_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
   struct cnc *self = dev_get_drvdata(dev);
-  return scnprintf(buf, PAGE_SIZE, "%zu\n", cnc_buffer_get_free_space(self));
+  size_t space;
+  int ret = cnc_buffer_get_free_space(self, &space);
+  return ret ? ret : scnprintf(buf, PAGE_SIZE, "%zu\n", space);
 }
 
 
@@ -285,12 +310,10 @@ static ssize_t streaming_show(struct device *dev, struct device_attribute *attr,
 static ssize_t streaming_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
   struct cnc *self = dev_get_drvdata(dev);
-  char ch;
-  if (count < 1) { return -EINVAL; }
-  ch = *buf;
-  if (ch != '0' && ch != '1') { return -EINVAL; }
+  int on, ret = attr_parse_bit(buf, count, &on);
+  if (ret) { return ret; }
   spin_lock_bh(&self->status_lock);
-  self->status.streaming = (ch == '1');
+  self->status.streaming = on;
   spin_unlock_bh(&self->status_lock);
   return count;
 }
@@ -313,16 +336,20 @@ void cnc_notify_state_changed(struct cnc *self)
 
 
 
-#define _DEFINE_COMMAND_ATTR(name) \
-  static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
-    struct cnc *self = dev_get_drvdata(dev); char ch; int ret; \
-    if (count < 1) { return -EINVAL; } \
-    ch = *buf; if (ch != '1') { return -EINVAL; } \
-    ret = cnc_##name(self); \
-    return (ret == 0) ? count : ret; \
-  } \
-  static DEVICE_ATTR(name, S_IWUSR, NULL, name##_store)
-#define DEFINE_COMMAND_ATTR(name) _DEFINE_COMMAND_ATTR(name)
+/* A command attribute's write (attr_command): the command is called only
+ * for a text it takes. A run and an enable take "1" alone, with one
+ * optional trailing newline; a stop, a halt and a disable take any text
+ * that begins with 1. A refused text is -EINVAL and changes nothing. The
+ * one name gives the file, the command it calls (cnc_<cmd>) and, as the
+ * written file's own name (attr->attr.name), the rule its text is read
+ * by. */
+#define _DEFINE_COMMAND_ATTR(cmd) \
+  static int cmd##_written(void *ctx) { return cnc_##cmd(ctx); } \
+  static ssize_t cmd##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
+    int ret = attr_command(attr->attr.name, buf, count, cmd##_written, dev_get_drvdata(dev)); \
+    return (ret == 0) ? count : ret; } \
+  static DEVICE_ATTR(cmd, S_IWUSR, NULL, cmd##_store)
+#define DEFINE_COMMAND_ATTR(cmd) _DEFINE_COMMAND_ATTR(cmd)
 
 #define DEFINE_MODE_ATTR(name, axis) \
   static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
@@ -346,15 +373,37 @@ void cnc_notify_state_changed(struct cnc *self)
     return scnprintf(buf, PAGE_SIZE, "%u\n", cnc_get_decay_mode(self, axis)); } \
   static DEVICE_ATTR(name, S_IRUSR|S_IWUSR, name##_show, name##_store)
 
-#define DEFINE_BOOL_ATTR(name, fn) \
-  static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
-    struct cnc *self = dev_get_drvdata(dev); char ch; int ret; \
-    if (count < 1) { return -EINVAL; } \
-    ch = *buf; if (ch != '0' && ch != '1') { return -EINVAL; } \
-    ret = fn(self, ch == '1'); \
-    return (ret == 0) ? count : ret; \
-  } \
-  static DEVICE_ATTR(name, S_IWUSR, NULL, name##_store)
+/* A single Z step: 1 away from the bed, 0 toward it (attr_parse_bit). */
+static ssize_t z_step_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  struct cnc *self = dev_get_drvdata(dev);
+  int up, ret = attr_parse_bit(buf, count, &up);
+  if (ret) { return ret; }
+  ret = cnc_single_z_step(self, up);
+  return (ret == 0) ? count : ret;
+}
+
+/* A latch holder's write, read fail-safe (attr_parse_latch): "0" unlocks
+ * the holder's lock, "1" locks it, and any other text locks it and is
+ * refused. The lock lands before the refusal is answered. */
+static ssize_t latch_store(struct cnc *self, int (*set)(struct cnc *, int),
+                           const char *buf, size_t count)
+{
+  int lock, bad = attr_parse_latch(buf, count, &lock);
+  int ret = set(self, lock);
+  if (bad) { return bad; }
+  return (ret == 0) ? count : ret;
+}
+
+static ssize_t laser_latch_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  return latch_store(dev_get_drvdata(dev), cnc_set_laser_latch, buf, count);
+}
+
+static ssize_t laser_latch_cooling_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  return latch_store(dev_get_drvdata(dev), cnc_set_laser_latch_cooling, buf, count);
+}
 
 /* Read-only attribute backed by an int-returning cnc_get_* function. */
 #define _DEFINE_RO_GETTER_ATTR(name, fn) \
@@ -370,23 +419,14 @@ void cnc_notify_state_changed(struct cnc *self)
 static ssize_t resume_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) {
   long long raw_value;
   int32_t value;
-  int64_t magnitude;
-  /* For ease of interfacing, allow signed and unsigned 2s complement values. */
-  /* (i.e. treat numbers in [2147483648,4294967295] as negative) */
+  /* For ease of interfacing, allow signed and unsigned 2s complement values
+   * (numbers in [2147483648,4294967295] are negative); the waypoint
+   * counter's 28 bits bound the magnitude (cnc_resume_value). */
   struct cnc *self = dev_get_drvdata(dev);
   int ret = kstrtoll(buf, 10, &raw_value);
   if (ret) { return ret; }
-  if (raw_value < -2147483648LL || raw_value > 4294967295LL) {
-    return -EINVAL;
-  }
-  value = (int32_t)raw_value;
-  /* The waypoint counter is a 28-bit field: a larger magnitude would
-   * silently truncate (e.g. 268435457 -> waypoint 1, re-enabling the
-   * laser after ONE step instead of 268M). */
-  magnitude = (value < 0) ? -(int64_t)value : value;
-  if (magnitude >= (1 << 28)) {
-    return -EINVAL;
-  }
+  ret = cnc_resume_value(raw_value, &value);
+  if (ret) { return ret; }
   if (value < 0) {
     ret = cnc_backtrack(self, -value);
   } else {
@@ -419,9 +459,9 @@ DEFINE_MODE_ATTR(ATTR_X_MODE, AXIS_X);
 DEFINE_MODE_ATTR(ATTR_Y_MODE, AXIS_Y);
 DEFINE_DECAY_ATTR(ATTR_X_DECAY, AXIS_X);
 DEFINE_DECAY_ATTR(ATTR_Y_DECAY, AXIS_Y);
-DEFINE_BOOL_ATTR(ATTR_Z_STEP, cnc_single_z_step);
-DEFINE_BOOL_ATTR(ATTR_LASER_LATCH, cnc_set_laser_latch);
-DEFINE_BOOL_ATTR(ATTR_LASER_LATCH_COOLING, cnc_set_laser_latch_cooling);
+DEFINE_DEVICE_ATTR(ATTR_Z_STEP, S_IWUSR, NULL, z_step_store);
+DEFINE_DEVICE_ATTR(ATTR_LASER_LATCH, S_IWUSR, NULL, laser_latch_store);
+DEFINE_DEVICE_ATTR(ATTR_LASER_LATCH_COOLING, S_IWUSR, NULL, laser_latch_cooling_store);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ENABLE, cnc_get_laser_enable);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ON, cnc_get_laser_on);
 DEFINE_RO_GETTER_ATTR(ATTR_LASER_ON_SAMPLED, cnc_get_laser_on_sampled);

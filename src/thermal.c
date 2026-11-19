@@ -23,6 +23,7 @@
 #include "thermal_private.h"
 #include "thermal.h"
 #include "device_attr.h"
+#include "attr_parse.h"
 #include "heater_lease.h"
 #include "thermal_safe.h"
 #include "io.h"
@@ -82,7 +83,7 @@ static void thermal_op_pins_low(void *ctx)
 {
   struct thermal *self = ctx;
   io_change_pins(self->gpios, THERMAL_NUM_GPIO_PINS, thermal_safe_pin_changes);
-  dev_err(self->dev, "making safe");
+  dev_info(self->dev, "making safe");
 }
 
 static void thermal_op_stop_timer(void *ctx)
@@ -246,9 +247,9 @@ static inline u64 get_tach_value_ns(struct tach_channel *tach)
 static ssize_t tec_on_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
   struct thermal *self = dev_get_drvdata(dev);
-  int ret;
-  if (count < 1 || (*buf != '0' && *buf != '1')) { return -EINVAL; }
-  ret = thermal_tec_store(&thermal_safe_ops, self, &self->leases, *buf == '1', ktime_get_ns(),
+  int on, ret = attr_parse_bit(buf, count, &on);
+  if (ret) { return ret; }
+  ret = thermal_tec_store(&thermal_safe_ops, self, &self->leases, on, ktime_get_ns(),
                           self->heater_lease_ms);
   return ret ? ret : count;
 }
@@ -259,13 +260,20 @@ static ssize_t tec_on_show(struct device *dev, struct device_attribute *attr, ch
   return scnprintf(buf, PAGE_SIZE, "%d\n", (gpio_get_value(self->gpios[PIN_TEC]) != 0));
 }
 
+/* A GPIO attribute's write (the pump's alone, DEFINE_GPIO_ATTR): exactly 0
+ * or 1 (attr_parse_bit) drives its pin. */
+static ssize_t thermal_gpio_store(struct device *dev, int pin, const char *buf, size_t count)
+{
+  struct thermal *self = dev_get_drvdata(dev);
+  int on;
+  if (attr_parse_bit(buf, count, &on)) { return -EINVAL; }
+  gpio_set_value(self->gpios[pin], on);
+  return count;
+}
+
 #define DEFINE_GPIO_ATTR(name, pin) \
   static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
-    struct thermal *self = dev_get_drvdata(dev); char ch; \
-    if (count < 1) { return -EINVAL; } \
-    ch = *buf; if (ch != '0' && ch != '1') { return -EINVAL; } \
-    gpio_set_value(self->gpios[pin], ch == '1'); \
-    return count; } \
+    return thermal_gpio_store(dev, pin, buf, count); } \
   static ssize_t name##_show(struct device *dev, struct device_attribute *attr, char *buf) { \
     struct thermal *self = dev_get_drvdata(dev); \
     return scnprintf(buf, PAGE_SIZE, "%d\n", (gpio_get_value(self->gpios[pin]) != 0)); } \

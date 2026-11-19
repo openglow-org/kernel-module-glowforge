@@ -13,12 +13,44 @@
 #
 #   - a source holds #if 0, or an if, while or for condition that starts
 #     with a constant (0, 0U, 0x0, !1, -1 > 0, NULL, false, true), or
-#     defines a function twice; or a #define in a driver source, or a
-#     lowercase one in a driver's private header, or a -D in the module's
+#     defines a function twice; or a #define in a driver source or in any
+#     header under src/ (in either case, but for the name's one definition
+#     in the header the lint's table says owns it), or a -D in the module's
 #     Makefile or Kbuild, names a call the lint reads or any name a held
 #     text holds; or those build files pass -include or -imacros;
 #   - a driver in glowforge.c has no .shutdown, or names one that is not
-#     its own (head_shutdown, pic_shutdown, cnc_shutdown, thermal_shutdown);
+#     its own (head_shutdown, pic_shutdown, cnc_shutdown, thermal_shutdown),
+#     or does not set .suppress_bind_attrs = true once (no unbind by hand;
+#     root's unbind of a supplier can still free a driver's data);
+#   - the stepper driver's remove does not free the fault IRQs and kill
+#     their tasklet, once, ahead of its hardware teardown;
+#   - a probe lacks its tree checks (the script's GPIO bank and bits, the
+#     timer's SDMA event) or the PIC's settle hold, or the PIC's level
+#     write or range write skips its 10-bit rule; the PIC settle's module
+#     parameter is written other than through its clamping set callback;
+#     the laser latch pair, the Z step or the
+#     live-feed declaration is not on its own store; a macro's on/off store
+#     (the head's bits, the pump) is not the one call to its function, or
+#     that function or the latch pair's write is named beyond its callers;
+#     a command attribute is not on the commands' one store, that store
+#     does not read its text by the written file's name, or cnc_api.c
+#     reaches a command (the run, the enable, the stop, the disable) any
+#     other way, or the halt but for the dead man's close; a command
+#     attribute's file is not named run, stop, halt, disable or enable as
+#     its macro says (the names every feeder writes); the PIC settle's
+#     parameter is named beyond its definition, its set callback and its
+#     readers, in any source; the PIC's transaction does not read the
+#     settle once, as stored, and spend it; the final close of the pulse
+#     device does not lock the latch for every holder; cnc_api.c's
+#     driver-data macro is not its text;
+#   - a rule header the host tests compile (cnc_backtrack.h, cnc_cmd.h,
+#     attr_parse.h, notifiers.h, and the dead-man chain's head_safe.h,
+#     head_verify.h, thermal_safe.h, pic_bus.h, pic_frame.h) holds a
+#     preprocessor conditional beyond its include guard and its
+#     kernel-or-host includes, or one of those holding more than #include
+#     lines (a rule that differed in the kernel build, a line for the
+#     kernel's console among them, would pass every host case);
+#   - a notifier's callback is set more often than its registrations use;
 #   - a function the lint holds whole is not exactly its text, or sits in
 #     an #if, #ifdef or #ifndef region (#else included): the shutdown
 #     hooks; the stepper driver's reboot notifier, its stop with the mark,
@@ -28,8 +60,28 @@
 #     state, its shutdown, its dead man's switch handler, its safe-state
 #     ops, its SMBus writes, its held writes with their refusal, the sysfs
 #     writes that call them, and head/safe (a 1 only, failing when a step
-#     did not hold); and the run start, refused once shut down before it
+#     did not hold); the run start, refused once shut down before it
 #     takes the run start's claim, which it gives back on every way out;
+#     the stop, halt, disable and enable, each its cnc_cmd.h sequence over
+#     the commands' table, and every op of that table, one step each, with
+#     its header (a parameter renamed over a file-scope name would leave
+#     the body's text in place); what the ops end in: the power-on (the
+#     rail, the startup pin set, the rail read back), the rail's off, the
+#     power-off, and the stop at once with its pin set and the state asked
+#     for; the stepper faults: the interrupt's handler through
+#     cnc_fault_edge_pends, its cookie through cnc_fault_dev_id; the
+#     tasklet through cnc_fault_take and cnc_fault_halts, the stop ahead of
+#     every log line; and the load's read through cnc_load_faults, the
+#     interrupts on the falling edge; the line that names a refusal for
+#     the shut-down mark; the latch line's drive (a lock parks
+#     FIRE) and the final close; a fresh open (the motor lock untouched);
+#     the oops handler, which marks the driver shut down; the
+#     controlled stop's start, FIRE parked as it starts; the stepper
+#     driver's fault IRQ free; the latch pair's fail-safe write, and the Z
+#     step's, the live-feed declaration's and the on/off stores' writes;
+#     the PIC settle parameter's set callback; the dead man's close's state
+#     read, and the dead-man chain's handlers with all they reach (no line
+#     at the console's level but on a failed write's branch);
 #   - a function the table names does not hold the text the table gives
 #     it, or holds it other than as a statement of its own: after a ; { }
 #     or a preprocessor line, in no block but plain ones (a block a
@@ -39,20 +91,21 @@
 #     registration before its return 0, with no return before it but a
 #     negative errno or its driver's disabled guard. The rows: the reboot,
 #     panic and oops notifiers registered, the reboot notifier
-#     unregistered, the stop's pin set, the refusal of an enable with the
-#     driver's own flag (the refusal's branch whole), the enable's and the
-#     run start's commits with their shutdown pin set; the head made safe at probe and at remove; the thermal
+#     unregistered, the stop's pin set, the run start's commit with its
+#     shutdown pin set; the head made safe at probe and at remove; the thermal
 #     driver's safe state and remove through thermal_safe.h, its notifiers
-#     registered; the interlock's switch device from the device tree's
+#     registered; the dead-man chain's three handlers (the PIC's, the
+#     head's, the thermal loop's) each set and registered on the chain at
+#     its probe; the interlock's switch device from the device tree's
 #     property; the PIC's zero, all zeros, as its bus's pre-close;
-#   - an ops table names a member twice, or the thermal, head and PIC
-#     tables do not name the ops the rules need;
+#   - an ops table names a member twice, or the thermal, head, PIC and
+#     commands' tables do not name the ops the rules need;
 #   - thermal.c calls a lease rule itself, writes the leases or a leased
 #     level, takes the leases' address, names the TEC's or the heater's pin
 #     anywhere but the places the rules allow, or gives a GPIO attribute
 #     any pin but the pump's;
 #   - a stepper driver source writes the shut-down mark anywhere but the
-#     stop, takes its address, or writes the status that holds it whole or
+#     stop and the oops handler, takes its address, or writes the status that holds it whole or
 #     takes that status's address; a head source writes the mark, or takes
 #     its address anywhere but the shutdown's call; any source names the
 #     mark in an offsetof; the head's SMBus writes, its writes with no
@@ -100,6 +153,8 @@ sub rx {
   $s =~ s/\s+/\\s*/g;
   return qr/$s/;
 }
+# One of the commands' ops: its context, then its one statement.
+sub cnc_op { my ($stmt) = @_; return rx(q#struct cnc \*self = ctx ; # . $stmt . q# \}#); }
 
 # The functions held whole: "file:function" => [body after its opening
 # brace, the rule it carries].
@@ -126,7 +181,7 @@ my %hook_body = (
       if \( ret && self->status.state != STATE_RUNNING \) \{
         if \( self->start.claimed \) \{ dev_err \( self->dev , \) ; \} else \{ dev_err \( self->dev , \) ; \}
       \}
-    \}
+    \} else \{ cnc_say_shut_down \( self \) ; \}
     spin_unlock_bh \( &self->status_lock \) ;
     if \( ret \) \{ return ret ; \}
     ret = cnc_run_claimed \( self , opts , stop_gen \) ;
@@ -134,15 +189,19 @@ my %hook_body = (
     cnc_start_release \( &self->start \) ;
     spin_unlock_bh \( &self->status_lock \) ;
     return ret ; \}#),
-    "a run start refused once shut down before it takes the run start's claim, the claim given back on every way out"],
+    "a run start refused once shut down, and that refusal named, before it takes the run start's claim, the claim given back on every way out"],
+  'cnc.c:cnc_say_shut_down' => [rx(q#dev_err_ratelimited \( self->dev , \) ; \}#),
+    "a refusal for the shut-down mark named in the log, rate-limited"],
   'cnc.c:cnc_atomic_safe' => [rx(q#epit_stop \( self->epit \) ;
     io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ; \}#),
     'the engine stopped and the shutdown pin set at a panic or an oops'],
   'cnc.c:cnc_panic_handler' => [rx(q#cnc_atomic_safe \( container_of \( nb , struct cnc , panic_notifier \) \) ;
     return NOTIFY_DONE ; \}#), 'the stepper driver parked at every panic'],
   'cnc.c:cnc_die_handler' => [rx(q#if \( action == DIE_OOPS \) \{
-    cnc_atomic_safe \( container_of \( nb , struct cnc , die_notifier \) \) ; \}
-    return NOTIFY_DONE ; \}#), 'the stepper driver parked at an oops'],
+    struct cnc \*self = container_of \( nb , struct cnc , die_notifier \) ;
+    cnc_atomic_safe \( self \) ;
+    self->status.shut_down = 1 ; \}
+    return NOTIFY_DONE ; \}#), 'the stepper driver parked at an oops, and marked shut down'],
   'thermal.c:thermal_shutdown' => [rx(q#struct thermal \*self = platform_get_drvdata \( pdev \) ;
     if \( !thermal_enabled \|\| !self \) \{ return ; \}
     dev_info \( &pdev->dev , , __func__ \) ;
@@ -165,7 +224,7 @@ my %hook_body = (
     gpio_set_value \( self->gpios \[ PIN_TEC \] , level \) ; \}#), "the TEC's pin to the rules' level"],
   'thermal.c:thermal_op_pins_low' => [rx(q#struct thermal \*self = ctx ;
     io_change_pins \( self->gpios , THERMAL_NUM_GPIO_PINS , thermal_safe_pin_changes \) ;
-    dev_err \( self->dev , \) ; \}#), "the heat sources' pins low"],
+    dev_info \( self->dev , \) ; \}#), "the heat sources' pins low, then an info line"],
   'thermal.c:heater_pwm_timer_cb' => [rx(q#struct thermal \*self = container_of \( timer , struct thermal , heater_pwm_timer \) ;
     int gpio = self->gpios \[ PIN_WATER_HEATER \] ;
     int level_now = gpio_get_value \( gpio \) ;
@@ -179,9 +238,9 @@ my %hook_body = (
     hrtimer_forward_now \( timer , ns_to_ktime \( next_ns \) \) ;
     return HRTIMER_RESTART ; \}#), "the timer's edge drives the heater as its lease says, on the clock"],
   'thermal.c:tec_on_store' => [rx(q#struct thermal \*self = dev_get_drvdata \( dev \) ;
-    int ret ;
-    if \( count < 1 \|\| \( \*buf != '0' && \*buf != '1' \) \) \{ return -EINVAL ; \}
-    ret = thermal_tec_store \( &thermal_safe_ops , self , &self->leases , \*buf == '1' , ktime_get_ns \( \) ,
+    int on , ret = attr_parse_bit \( buf , count , &on \) ;
+    if \( ret \) \{ return ret ; \}
+    ret = thermal_tec_store \( &thermal_safe_ops , self , &self->leases , on , ktime_get_ns \( \) ,
       self->heater_lease_ms \) ;
     return ret \? ret : count ; \}#), "the TEC's write takes the heater's lease and the stop rule"],
   'thermal.c:thermal_set_heater_duty_fraction' => [rx(q#return thermal_heater_store \( &thermal_safe_ops , self , &self->leases , duty_fraction ,
@@ -248,11 +307,337 @@ my %hook_body = (
     uint16_t new_value = 0 ;
     int ret ;
     if \( count >= PAGE_SIZE \) return -E2BIG ;
-    if \( sscanf \( buf , , &new_value \) != 1 \) return -EINVAL ;
-    if \( new_value > 0x03ff \) return -EINVAL ;
+    ret = attr_parse_level \( buf , count , &new_value \) ;
+    if \( ret \) return ret ;
     ret = head_write_word_held \( client , reg , new_value \) ;
     return \( ret >= 0 \) \? count : ret ; \}#), "the head's word attributes write through the refusal"],
+  'head_api.c:head_write_bool_ascii' => [rx(q#int on ;
+    ssize_t ret = attr_parse_bit \( buf , count , &on \) ;
+    if \( ret \) \{ return ret ; \}
+    ret = head_write_bit_ascii \( dev , reg , bit , on \) ;
+    return \( ret < 0 \) \? ret : count ; \}#), "the head's on/off attributes take 0 or 1 alone, through the refusal"],
+  'thermal.c:thermal_gpio_store' => [rx(q#struct thermal \*self = dev_get_drvdata \( dev \) ;
+    int on ;
+    if \( attr_parse_bit \( buf , count , &on \) \) \{ return -EINVAL ; \}
+    gpio_set_value \( self->gpios \[ pin \] , on \) ;
+    return count ; \}#), "the pump's attribute takes 0 or 1 alone"],
+  # The stop, the halt, the disable and the enable: cnc_cmd.h's sequences
+  # over the commands' table, whose ops are one step each.
+  'cnc.c:cnc_stop' => [rx(q#return cnc_cmd_stop \( &cnc_cmd_ops , self \) ; \}#), "a stop is cnc_cmd_stop's sequence"],
+  'cnc.c:cnc_halt' => [rx(q#return cnc_cmd_halt \( &cnc_cmd_ops , self \) ; \}#), "a halt is cnc_cmd_halt's sequence"],
+  'cnc.c:cnc_disable' => [rx(q#return cnc_cmd_disable \( &cnc_cmd_ops , self \) ; \}#), "a disable is cnc_cmd_disable's sequence"],
+  'cnc.c:cnc_enable' => [rx(q#return cnc_cmd_enable \( &cnc_cmd_ops , self \) ; \}#), "an enable is cnc_cmd_enable's sequence"],
+  'cnc.c:cnc_op_lock' => [cnc_op(q#spin_lock_bh \( &self->status_lock \) ;#), "the commands' lock is status_lock"],
+  'cnc.c:cnc_op_unlock' => [cnc_op(q#spin_unlock_bh \( &self->status_lock \) ;#), "the commands' unlock releases status_lock"],
+  'cnc.c:cnc_op_mutex_lock' => [cnc_op(q#mutex_lock \( &self->pulsebuf_lock \) ;#), "the commands' mutex is pulsebuf_lock"],
+  'cnc.c:cnc_op_mutex_unlock' => [cnc_op(q#mutex_unlock \( &self->pulsebuf_lock \) ;#), "the commands' mutex released"],
+  'cnc.c:cnc_op_stop_request' => [cnc_op(q#cnc_start_stop \( &self->start \) ;#), "a stop request moves the stop generation"],
+  'cnc.c:cnc_op_state' => [cnc_op(q#return self->status.state ;#), "the commands read the driver's state"],
+  'cnc.c:cnc_op_decel' => [cnc_op(q#_cnc_decel_start \( self \) ;#), "a stop decelerates through the controlled stop's start"],
+  'cnc.c:cnc_op_to_idle' => [cnc_op(q#self->status.state = STATE_IDLE ;
+    cnc_notify_state_changed \( self \) ;#), "the state to idle, said"],
+  'cnc.c:cnc_op_driver_stop' => [cnc_op(q#_driver_stop \( self , next \) ;#), "a stop at once is the driver stop"],
+  'cnc.c:cnc_op_shutdown_pins' => [cnc_op(q#io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;#), "the shutdown pin set"],
+  'cnc.c:cnc_op_rail_off' => [cnc_op(q#stepper_supply_off \( self \) ;#), "the 40 V rail off"],
+  'cnc.c:cnc_op_power_on' => [cnc_op(q#return stepper_power_on_unchecked \( self \) ;#), "the steppers powered, the rail's answer returned"],
+  'cnc.c:cnc_op_power_off' => [cnc_op(q#stepper_power_off \( self \) ;#), "the steppers powered off"],
+  'cnc.c:cnc_op_live_faults' => [cnc_op(q#return _cnc_live_faults \( self \) ;#), "the fault lines as they read now"],
+  'cnc.c:cnc_op_triggered_fatal' => [cnc_op(q#return self->status.triggered_faults & CNC_FATAL_FAULTS ;#), "the latched fatal faults"],
+  'cnc.c:cnc_op_ignored' => [cnc_op(q#return self->ignored_faults ;#), "the ignored fault lines"],
+  'cnc.c:cnc_op_reboot_stopped' => [cnc_op(q#return self->status.shut_down ;#), "the reboot stop's mark"],
+  'cnc.c:cnc_op_clear_faults' => [cnc_op(q#self->status.triggered_faults = 0 ;#), "a recovery clears the latched faults"],
+  'cnc.c:cnc_op_note' => [cnc_op(q#if \( what == CNC_NOTE_FAULT_LATCHED \) \{ dev_err \( self->dev , \) ; \}
+    else if \( what == CNC_NOTE_LINE_ASSERTED \) \{ dev_err \( self->dev , \) ; \}
+    else if \( what == CNC_NOTE_SHUT_DOWN \) \{ cnc_say_shut_down \( self \) ; \}
+    else \{ dev_err \( self->dev , , err == -EPERM \? : \) ; \}#), "an enable's refusal named"],
+  # What the ops end in: the rail on with the startup pin set and its
+  # read-back, the rail off, the rail off with the shutdown pin set, and
+  # the stop at once with the pin set its rule picks and the state asked for.
+  'cnc.c:stepper_power_on_unchecked' => [rx(q#int ret = 0 ;
+    if \( !regulator_is_enabled \( self->supply_40v \) \) \{
+      ret = regulator_enable \( self->supply_40v \) ;
+      if \( ret \) \{ dev_err \( self->dev , , ret \) ; \} else \{ dev_info \( self->dev , \) ; \}
+    \}
+    io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_startup_pin_changes \) ;
+    if \( !ret && regulator_is_enabled \( self->supply_40v \) <= 0 \) \{ ret = -EIO ; \}
+    return ret ; \}#), "the power-on: the rail on when it is off, the startup pin set, the rail read back"],
+  'cnc.c:stepper_supply_off' => [rx(q#if \( regulator_is_enabled \( self->supply_40v \) \) \{
+      if \( regulator_disable \( self->supply_40v \) \) \{ dev_err \( self->dev , \) ; \} else \{ dev_info \( self->dev , \) ; \}
+    \} \}#), "the 40 V rail off whenever it reads on"],
+  'cnc.c:stepper_power_off' => [rx(q#stepper_supply_off \( self \) ;
+    io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ; \}#),
+    "the power-off: the rail off, then the shutdown pin set"],
+  'cnc.c:_driver_stop' => [rx(q#dev_dbg \( self->dev , \) ;
+    epit_stop \( self->epit \) ;
+    if \( !in_softirq \( \) \) \{ hrtimer_cancel \( &self->charge_pump_timer \) ; \}
+    sdma_event_disable \( self->sdmac , epit_sdma_event \( self->epit \) \) ;
+    _cnc_ramp_stop \( self \) ;
+    self->status.waypoint_armed = false ;
+    self->status.decel_on_interrupt = false ;
+    self->status.running_backward = false ;
+    if \( cnc_stop_takes_shutdown_pins \( next_state , self->status.shut_down \) \) \{
+      io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ; \}
+    else \{ io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_stop_pin_changes \) ; \}
+    dev_dbg \( self->dev , \) ;
+    self->status.state = next_state ;
+    cnc_start_stop \( &self->start \) ;
+    cnc_notify_state_changed \( self \) ; \}#),
+    "the stop at once: the engine stopped, the pin set its rule picks, the state asked for, the stop generation moved"],
+  # The stepper faults, from the edge to the stop: the interrupt's take
+  # through its rule, the tasklet's taking through its own, the stop into
+  # the fault state; and the load, its faults and state through their rule,
+  # the interrupts on the falling edge.
+  'cnc.c:cnc_fault_pending_take' => [rx(q#struct cnc \*self = ctx ;
+    return test_and_clear_bit \( bit , &self->pending_faults \) ; \}#), "a pending fault flag tested and cleared"],
+  'cnc.c:fault_tasklet_fn' => [rx(q#struct cnc \*self = \( struct cnc \* \) data ;
+    struct cnc_fault_taken t = cnc_fault_take \( NUM_FAULT_CONDITIONS , cnc_fault_pending_take , self ,
+      self->status.triggered_faults \) ;
+    bool stopped = false ;
+    int bit ;
+    self->status.triggered_faults = t.triggered ;
+    if \( cnc_fault_halts \( t.taken , CNC_FATAL_FAULTS , self->status.state \) \) \{
+      _driver_stop \( self , STATE_FAULT \) ;
+      stopped = true ; \}
+    for \( bit = 0 ; bit < NUM_FAULT_CONDITIONS ; bit\+\+ \) \{
+      if \( t.fresh & \( 1 << bit \) \) \{ dev_err \( self->dev , , bit \) ; \}
+    \}
+    if \( stopped \) \{ dev_err \( self->dev , \) ; \} \}#),
+    "the fault tasklet: every pending fault taken and latched, a fatal one stopping the driver into the fault state before any line is logged"],
+  'cnc.c:cnc_assert_fault' => [rx(q#set_bit \( fault_num , &self->pending_faults \) ;
+    tasklet_hi_schedule \( &self->fault_tasklet \) ; \}#), "a fault made pending for its tasklet"],
+  'cnc.c:cnc_fault_irq_handler' => [rx(q#struct cnc \*self = \( struct cnc \* \) cnc_fault_dev_self \( \( uintptr_t \) dev_id \) ;
+    u32 fault_num = cnc_fault_dev_line \( \( uintptr_t \) dev_id \) ;
+    if \( fault_num >= NUM_STEPPER_FAULT_SIGNALS \) \{ return IRQ_HANDLED ; \}
+    if \( cnc_fault_edge_pends \( gpio_get_value \( self->gpios \[ stepper_fault_gpios \[ fault_num \] \] \) ,
+      self->ignored_faults , fault_num \) \) \{
+      cnc_assert_fault \( self , fault_num \) ; \}
+    return IRQ_HANDLED ; \}#), "the fault interrupt reads its cookie through its rule and takes an edge as cnc_fault_edge_pends says"],
+  'cnc.c:cnc_register_fault_irqs' => [rx(q#int i ;
+    int fault_irqs \[ NUM_STEPPER_FAULT_SIGNALS \] ;
+    int initial_fault_state = 0 ;
+    struct cnc_load load ;
+    for \( i = 0 ; i < NUM_STEPPER_FAULT_SIGNALS ; i\+\+ \) \{
+      int pin_id = stepper_fault_gpios \[ i \] ;
+      int gpio = self->gpios \[ pin_id \] ;
+      int irq = gpio_to_irq \( gpio \) ;
+      if \( irq < 0 \) \{ dev_err \( self->dev , , gpio \) ; return irq ; \}
+      fault_irqs \[ i \] = irq ;
+      initial_fault_state \|= \( \( gpio_get_value \( self->gpios \[ pin_id \] \) == 0 \) << i \) ; \}
+    spin_lock_bh \( &self->status_lock \) ;
+    load = cnc_load_faults \( initial_fault_state , self->ignored_faults \) ;
+    self->status.triggered_faults = load.triggered ;
+    self->status.state = load.state ;
+    spin_unlock_bh \( &self->status_lock \) ;
+    for \( i = 0 ; i < NUM_STEPPER_FAULT_SIGNALS ; i\+\+ \) \{
+      int pin_id = stepper_fault_gpios \[ i \] ;
+      int irq = fault_irqs \[ i \] ;
+      int ret = devm_request_irq \( self->dev , irq , cnc_fault_irq_handler , IRQF_TRIGGER_FALLING ,
+        pin_configs \[ pin_id \] \.name , \( void \* \) cnc_fault_dev_id \( \( uintptr_t \) self , i \) \) ;
+      if \( ret \) \{ dev_err \( self->dev , , irq , ret \) ; return ret ; \}
+      self->fault_irqs \[ i \] = irq ; \}
+    return 0 ; \}#),
+    "the load's faults and state through cnc_load_faults, and each fault interrupt on its falling edge"],
+  # The latch line's drive: a lock sets the latch and parks FIRE; an unlock
+  # restores the FIRE drive only as latch_unlock_fire_drive says. The final
+  # close locks for every holder and touches nothing else.
+  'cnc.c:_cnc_latch_drive' => [rx(q#switch \( drive \) \{
+    case LATCH_DRIVE_LOCK :
+      gpio_set_value \( self->gpios \[ PIN_LASER_LATCH_RESET \] , 1 \) ;
+      gpio_direction_input \( self->gpios \[ PIN_LASER_ON \] \) ;
+      return 0 ;
+    case LATCH_DRIVE_UNLOCK :
+      gpio_set_value \( self->gpios \[ PIN_LASER_LATCH_RESET \] , 0 \) ;
+      if \( latch_unlock_fire_drive \( self->status.state == STATE_RUNNING ,
+        self->status.accelerating \|\| self->status.decelerating \) \) \{
+        gpio_direction_output \( self->gpios \[ PIN_LASER_ON \] , 0 \) ; \}
+      return 0 ;
+    case LATCH_DRIVE_REFUSED : return -EBUSY ;
+    case LATCH_DRIVE_NONE :
+    default : return 0 ; \} \}#), "a latch lock parks FIRE, and an unlock restores its drive only at rest"],
+  'cnc.c:cnc_laser_latch_close' => [rx(q#spin_lock_bh \( &self->status_lock \) ;
+    self->latch_holders = latch_holders_closed \( \) ;
+    _cnc_latch_drive \( self , LATCH_DRIVE_LOCK \) ;
+    spin_unlock_bh \( &self->status_lock \) ; \}#), "the final close locks the latch for every holder, and nothing more"],
+  # A fresh open: the dead man's switch disarmed, no fault ignored, the
+  # streaming flag as its rule says; the motor lock is not touched.
+  'cnc_api.c:pulsedev_open' => [rx(q#DEV_SELF_FROM_FILP \( filp \) ;
+    if \( test_and_set_bit \( 0 , &self->pulsedev_in_use \) \) \{
+      dev_warn \( dev , PULSE_DEVICE_PATH \) ;
+      return -EBUSY ; \}
+    self->deadman_switch_active = false ;
+    self->ignored_faults = 0 ;
+    spin_lock_bh \( &self->status_lock \) ;
+    if \( cnc_open_resets_run_settings \( self->status.state , self->start.claimed \) \) \{
+      self->status.streaming = false ; \}
+    spin_unlock_bh \( &self->status_lock \) ;
+    dev_info \( dev , PULSE_DEVICE_PATH \) ;
+    return 0 ; \}#), "a fresh open's resets, the motor lock carried over"],
+  # A controlled stop: its start from the ramp's flags (cnc_decel_from), and
+  # FIRE parked as it starts.
+  'cnc.c:_cnc_decel_start' => [rx(q#enum cnc_decel_from from = cnc_decel_from \( self->status.accelerating ,
+      self->status.decelerating \) ;
+    if \( from == CNC_DECEL_UNDER_WAY \) \{ return ; \}
+    dev_dbg \( self->dev , \) ;
+    if \( from == CNC_DECEL_FROM_STEP \) \{ self->ramp_step_freq = self->step_freq ; \}
+    self->status.accelerating = false ;
+    self->status.decelerating = true ;
+    gpio_direction_input \( self->gpios \[ PIN_LASER_ON \] \) ;
+    _cnc_ramp_start \( self \) ; \}#), "a controlled stop starts as cnc_decel_from says and parks FIRE as it starts"],
+  'cnc.c:cnc_free_fault_irqs' => [rx(q#int i ;
+    for \( i = 0 ; i < NUM_STEPPER_FAULT_SIGNALS ; i\+\+ \) \{
+      if \( self->fault_irqs \[ i \] > 0 \) \{
+        devm_free_irq \( self->dev , self->fault_irqs \[ i \] , \( void \* \) cnc_fault_dev_id \( \( uintptr_t \) self , i \) \) ;
+        self->fault_irqs \[ i \] = 0 ; \} \} \}#), "every fault IRQ a probe registered is freed"],
+  # A write of the PIC settle's parameter, held to its bound as it lands.
+  'glowforge.c:pic_settle_set' => [rx(q#unsigned int us ;
+    int ret = pic_settle_parse \( val , &us \) ;
+    if \( ret \) \{ return ret ; \}
+    WRITE_ONCE \( pic_settle_us , us \) ;
+    return 0 ; \}#), "a write of the PIC settle is read whole and held to its bound before it lands"],
+  # The latch pair's writes, fail-safe; the Z step's and the live-feed
+  # declaration's, 0 or 1 alone.
+  'cnc_api.c:latch_store' => [rx(q#int lock , bad = attr_parse_latch \( buf , count , &lock \) ;
+    int ret = set \( self , lock \) ;
+    if \( bad \) \{ return bad ; \}
+    return \( ret == 0 \) \? count : ret ; \}#), "a latch write locks on any text but 0, and the lock lands before a refusal"],
+  'cnc_api.c:laser_latch_store' => [rx(q#return latch_store \( dev_get_drvdata \( dev \) , cnc_set_laser_latch , buf , count \) ; \}#),
+    "the controller's latch through the fail-safe write"],
+  'cnc_api.c:laser_latch_cooling_store' => [rx(q#return latch_store \( dev_get_drvdata \( dev \) , cnc_set_laser_latch_cooling , buf , count \) ; \}#),
+    "the cooling engine's latch through the fail-safe write"],
+  'cnc_api.c:z_step_store' => [rx(q#struct cnc \*self = dev_get_drvdata \( dev \) ;
+    int up , ret = attr_parse_bit \( buf , count , &up \) ;
+    if \( ret \) \{ return ret ; \}
+    ret = cnc_single_z_step \( self , up \) ;
+    return \( ret == 0 \) \? count : ret ; \}#), "a Z step takes 0 or 1 alone"],
+  'cnc_api.c:streaming_store' => [rx(q#struct cnc \*self = dev_get_drvdata \( dev \) ;
+    int on , ret = attr_parse_bit \( buf , count , &on \) ;
+    if \( ret \) \{ return ret ; \}
+    spin_lock_bh \( &self->status_lock \) ;
+    self->status.streaming = on ;
+    spin_unlock_bh \( &self->status_lock \) ;
+    return count ; \}#), "the live-feed declaration takes 0 or 1 alone"],
 );
+
+# The header of a function held whole, from its line's start to its opening
+# brace: its return type, its name and its parameters as its body names
+# them. A body held whole says nothing of a parameter renamed over a
+# file-scope name the body would then read instead.
+my $op_void = sub { my ($name) = @_; return rx("static void cnc_op_$name " . q#\( void \*ctx \)#); };
+my %hook_sig = (
+  (map { ("cnc.c:cnc_op_$_" => $op_void->($_)) } qw(lock unlock mutex_lock mutex_unlock stop_request decel
+     to_idle shutdown_pins rail_off power_off clear_faults)),
+  'cnc.c:cnc_op_state' => rx(q#static enum cnc_state cnc_op_state \( void \*ctx \)#),
+  'cnc.c:cnc_op_driver_stop' => rx(q#static void cnc_op_driver_stop \( void \*ctx , enum cnc_state next \)#),
+  'cnc.c:cnc_op_power_on' => rx(q#static int cnc_op_power_on \( void \*ctx \)#),
+  'cnc.c:cnc_op_live_faults' => rx(q#static uint32_t cnc_op_live_faults \( void \*ctx \)#),
+  'cnc.c:cnc_op_triggered_fatal' => rx(q#static uint32_t cnc_op_triggered_fatal \( void \*ctx \)#),
+  'cnc.c:cnc_op_ignored' => rx(q#static uint32_t cnc_op_ignored \( void \*ctx \)#),
+  'cnc.c:cnc_op_reboot_stopped' => rx(q#static int cnc_op_reboot_stopped \( void \*ctx \)#),
+  'cnc.c:cnc_op_note' => rx(q#static void cnc_op_note \( void \*ctx , enum cnc_note what , int err \)#),
+  'cnc.c:stepper_power_on_unchecked' => rx(q#static int stepper_power_on_unchecked \( struct cnc \*self \)#),
+  'cnc.c:stepper_supply_off' => rx(q#static void stepper_supply_off \( struct cnc \*self \)#),
+  'cnc.c:stepper_power_off' => rx(q#static void stepper_power_off \( struct cnc \*self \)#),
+  'cnc.c:_driver_stop' => rx(q#static void _driver_stop \( struct cnc \*self , enum cnc_state next_state \)#),
+  'cnc.c:cnc_fault_pending_take' => rx(q#static bool cnc_fault_pending_take \( void \*ctx , unsigned int bit \)#),
+  'cnc.c:fault_tasklet_fn' => rx(q#static void fault_tasklet_fn \( unsigned long data \)#),
+  'cnc.c:cnc_assert_fault' => rx(q#static inline void cnc_assert_fault \( struct cnc \*self , int fault_num \)#),
+  'cnc.c:cnc_fault_irq_handler' => rx(q#static irqreturn_t cnc_fault_irq_handler \( int irq , void \*dev_id \)#),
+  'cnc.c:cnc_register_fault_irqs' => rx(q#static int cnc_register_fault_irqs \( struct cnc \*self \)#),
+  'cnc.c:_cnc_latch_drive' => rx(q#static int _cnc_latch_drive \( struct cnc \*self , enum latch_drive drive \)#),
+  'cnc.c:cnc_laser_latch_close' => rx(q#void cnc_laser_latch_close \( struct cnc \*self \)#),
+  'cnc.c:cnc_die_handler' => rx(q#static int cnc_die_handler \( struct notifier_block \*nb , unsigned long action , void \*data \)#),
+  'cnc.c:cnc_say_shut_down' => rx(q#static void cnc_say_shut_down \( struct cnc \*self \)#),
+  'cnc_api.c:pulsedev_open' => rx(q#static int pulsedev_open \( struct inode \*inode , struct file \*filp \)#),
+);
+
+# Texts a file must hold once, at file scope, outside every #if region:
+# [file, pattern, what it is].
+my @file_texts = (
+  ['glowforge.c', rx(q#module_param_cb \( pic_settle_us , &pic_settle_ops , &pic_settle_us , 0644 \) ;#),
+    "the PIC settle's parameter written through its clamping set callback"],
+  ['cnc_api.c', rx(q#DEFINE_DEVICE_ATTR \( ATTR_LASER_LATCH , S_IWUSR , NULL , laser_latch_store \) ;#),
+    "the controller's latch attribute on its fail-safe write"],
+  ['cnc_api.c', rx(q#DEFINE_DEVICE_ATTR \( ATTR_LASER_LATCH_COOLING , S_IWUSR , NULL , laser_latch_cooling_store \) ;#),
+    "the cooling engine's latch attribute on its fail-safe write"],
+  ['cnc_api.c', rx(q#DEFINE_DEVICE_ATTR \( ATTR_Z_STEP , S_IWUSR , NULL , z_step_store \) ;#),
+    "the Z step attribute on its write"],
+  ['cnc_api.c', rx(q#DEFINE_DEVICE_ATTR \( ATTR_STREAMING , S_IRUSR\|S_IWUSR , streaming_show , streaming_store \) ;#),
+    "the live-feed declaration on its write"],
+  # The five commands, each through the commands' one store: the name that
+  # makes the file is the name its command (cnc_<name>) and its text rule
+  # (attr_command, by the written file's name) go by.
+  ['cnc_api.c', rx(q!# define DEFINE_COMMAND_ATTR \( cmd \) _DEFINE_COMMAND_ATTR \( cmd \)!),
+    "the command attributes' macro as its one store"],
+  ['cnc_api.c', rx(q#DEFINE_COMMAND_ATTR \( ATTR_RUN \) ;#), "the run attribute on the commands' store"],
+  ['cnc_api.c', rx(q#DEFINE_COMMAND_ATTR \( ATTR_STOP \) ;#), "the stop attribute on the commands' store"],
+  ['cnc_api.c', rx(q#DEFINE_COMMAND_ATTR \( ATTR_HALT \) ;#), "the halt attribute on the commands' store"],
+  ['cnc_api.c', rx(q#DEFINE_COMMAND_ATTR \( ATTR_DISABLE \) ;#), "the disable attribute on the commands' store"],
+  ['cnc_api.c', rx(q#DEFINE_COMMAND_ATTR \( ATTR_ENABLE \) ;#), "the enable attribute on the commands' store"],
+);
+
+# The macros whose store is one call: [file, macro, the store's text in
+# its one #define, what it is].
+my @define_texts = (
+  ['head_api.c', 'DEFINE_HEAD_RW_BOOL_ATTR',
+    rx(q!static ssize_t name##_store \( struct device \*dev , struct device_attribute \*attr , const char \*buf , size_t count \) \{
+      return head_write_bool_ascii \( dev , reg , bit , buf , count \) ; \}!), "the head's on/off stores"],
+  ['thermal.c', 'DEFINE_GPIO_ATTR',
+    rx(q!static ssize_t name##_store \( struct device \*dev , struct device_attribute \*attr , const char \*buf , size_t count \) \{
+      return thermal_gpio_store \( dev , pin , buf , count \) ; \}!), "the pump's store"],
+  ['cnc_api.c', '_DEFINE_COMMAND_ATTR',
+    rx(q!^ \( cmd \) static int cmd##_written \( void \*ctx \) \{ return cnc_##cmd \( ctx \) ; \}
+      static ssize_t cmd##_store \( struct device \*dev , struct device_attribute \*attr , const char \*buf , size_t count \) \{
+      int ret = attr_command \( attr->attr\.name , buf , count , cmd##_written , dev_get_drvdata \( dev \) \) ;
+      return \( ret == 0 \) \? count : ret ; \}
+      static DEVICE_ATTR \( cmd , S_IWUSR , NULL , cmd##_store \)$!),
+    "a command's store: the command called only for a text the written file's name takes"],
+);
+
+# The macros held whole: [file, macro, its one #define's text after its
+# name, what it is].
+my @define_whole = (
+  ['cnc_api.c', 'DEV_SELF_FROM_FILP',
+    rx(q~^ \( filp \) struct device \*dev = \( \( struct miscdevice \* \) filp->private_data \)->parent ;
+      struct cnc \*self = dev_get_drvdata \( dev \) ;
+      if \( unlikely \( !self \) \) \{ return -ENODEV ; \}$~),
+    "the fops' driver data: the device, its data, and -ENODEV with none"],
+);
+
+# Names a file holds only so many times: its definition and the callers
+# the rules allow.
+my %reach = (
+  'thermal.c'  => { thermal_gpio_store => 2 },      # its definition and DEFINE_GPIO_ATTR's store
+  'head_api.c' => { head_write_bool_ascii => 2 },   # its definition and DEFINE_HEAD_RW_BOOL_ATTR's store
+  'cnc_api.c'  => { latch_store => 3,               # its definition and the two latch stores
+                    attr_command => 1,              # the commands' one store
+                    _DEFINE_COMMAND_ATTR => 2,      # its definition and DEFINE_COMMAND_ATTR's
+                    DEFINE_COMMAND_ATTR => 6,       # its definition and the five commands
+                    # The commands themselves: reached through the one
+                    # store alone (cnc_<name>, pasted there), but for the
+                    # dead man's close, which halts.
+                    cnc_run => 0, cnc_enable => 0, cnc_stop => 0, cnc_disable => 0, cnc_halt => 1 },
+  # The PIC settle's parameter: its definition, its set callback's store,
+  # the parameter's two names and its description; in pic.c its
+  # declaration, the transaction's read and the probe's hold.
+  'glowforge.c' => { pic_settle_us => 5 },
+  'pic.c'       => { pic_settle_us => 3 },
+  # A notifier's callback set once per registration: the stepper driver's
+  # panic, oops and reboot notifiers; the thermal driver's dead man's switch,
+  # panic and oops notifiers; the head's dead man's switch notifier.
+  'cnc.c'       => { notifier_call => 3 },
+  'thermal.c'   => { notifier_call => 3 },
+  'head.c'      => { notifier_call => 1 },
+);
+# Preprocessor conditionals (#if, #ifdef, #ifndef, #elif) a rule header may
+# hold: its include guard, and its kernel-or-host includes where it has
+# them. The host cases compile the host branch; nothing else may differ.
+# The dead-man chain's rule headers are held so: their inline functions
+# run between the close's start and the chain's last safing write.
+my %header_ifs = ('cnc_backtrack.h' => 2, 'cnc_cmd.h' => 1, 'attr_parse.h' => 2, 'notifiers.h' => 1,
+                  'head_safe.h' => 1, 'head_verify.h' => 2, 'thermal_safe.h' => 2,
+                  'pic_bus.h' => 1, 'pic_frame.h' => 2);
+# Names no other source may hold at all: a second writer would skip the rule.
+my %reach_nowhere_else = (pic_settle_us => [qw(glowforge.c pic.c)]);
 
 # Each text a function must hold: [file, function, pattern, what it is,
 # before its last return 0, the one block header it may sit under].
@@ -264,16 +649,33 @@ my @must = (
   ['cnc.c', 'cnc_probe', rx(q#self->die_notifier.notifier_call = cnc_die_handler ;
      register_die_notifier \( &self->die_notifier \) ;#), "the stepper driver's oops notifier registered", 1],
   ['cnc.c', 'cnc_remove', rx(q#unregister_reboot_notifier \( &self->reboot_notifier \) ;#), 'the reboot notifier unregistered'],
+  ['cnc.c', 'cnc_probe', rx(q#self->status.state = STATE_DISABLED ;#), 'the driver loaded disabled', 1],
+  ['cnc.c', 'cnc_probe', rx(q#ret = cnc_register_fault_irqs \( self \) ;
+     if \( ret \) \{ goto failed_register_fault_irqs ; \}#), "the load's faults read and the fault interrupts registered", 1],
+  ['cnc.c', 'cnc_probe', rx(q#ret = cnc_sdma_bank \( self , pdev->dev.of_node \) ;
+     if \( ret \) \{ goto failed_pwm_init ; \}#), "the script's GPIO bank checked against the device tree", 1],
+  ['cnc.c', 'cnc_probe', rx(q#if \( epit_sdma_event \( self->epit \) < 0 \) \{
+     ret = dev_err_probe \( &pdev->dev , -EINVAL , \) ;
+     goto failed_epit_init ; \}#), "the timer's SDMA event checked", 1],
+  ['pic.c', 'pic_probe', rx(q#pic_settle_take \( &pic_settle_us \) ;#), 'the PIC settle held to its bound', 1],
+  ['pic_api.c', 'pic_write_register_ascii', rx(q#ret = attr_parse_level \( buf , count , &new_value \) ;
+     if \( ret \) \{ return ret ; \}
+     ret = pic_write_one_register \( spi , reg , new_value \) ;#), "a PIC level read whole and held to 10 bits"],
+  ['pic.c', 'pic_write_register_range', rx(q#ret = attr_levels_errno \( \( const pic_value \* \) buf , num_regs \) ;
+     if \( ret \) \{ return ret ; \}#), "the PIC's outputs held to 10 bits"],
   ['cnc.c', '_driver_stop', rx(q#if \( cnc_stop_takes_shutdown_pins \( next_state , self->status.shut_down \) \) \{
      io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;#), "the stop's pin set"],
-  ['cnc.c', 'cnc_enable', rx(q#ret = cnc_shutdown_errno \( self->status.shut_down \) ;
-     if \( ret \) \{ \} else switch \( self->status.state \) \{#), 'an enable refused once shut down'],
-  ['cnc.c', 'cnc_enable', rx(q#ret = cnc_enable_commit_errno \( [^;]* , self->status.shut_down \) ;
-     if \( ret == -ESHUTDOWN \) \{
-     io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;#), "the enable's commit and its shutdown pin set"],
   ['cnc.c', 'cnc_run_claimed', rx(q#ret = cnc_run_commit_errno \( [^;]* , self->status.shut_down \) ;
      if \( ret == -ESHUTDOWN \) \{
-     io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;#), "the run start's commit and its shutdown pin set"],
+     io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;
+     cnc_say_shut_down \( self \) ; \}#), "the run start's commit, its shutdown pin set and the refusal named"],
+  ['cnc_api.c', 'pulsedev_close', rx(q#cnc_laser_latch_close \( self \) ;#), "the final close locks the latch for every holder"],
+  ['pic.c', 'pic_spi_xfer', rx(q#unsigned int settle = READ_ONCE \( pic_settle_us \) ;#), "the PIC settle read once, as stored"],
+  ['pic.c', 'pic_spi_xfer', rx(q#while \( settle \) \{
+     unsigned int step = settle > 50 \? 50 : settle ;
+     udelay \( step \) ;
+     settle -= step ; \}
+     return spi_sync_transfer \( spi , &x , 1 \) ; \}#), "the PIC settle spent as read, then the transfer"],
   ['cnc.c', 'cnc_probe', rx(q#struct device_node \*switches = of_parse_phandle \( pdev->dev.of_node , CNC_INTERLOCK_SWITCHES_PROP , 0 \) ;#), "the interlock's switch device from the device tree", 1],
   ['head.c', 'head_probe', rx(q#head_make_safe \( self \) ;#), 'the head made safe at probe', 1],
   ['head.c', 'head_remove', rx(q#head_make_safe \( self \) ;#), 'the head made safe at remove'],
@@ -285,6 +687,17 @@ my @must = (
   ['thermal.c', 'thermal_probe', rx(q#self->die_notifier.notifier_call = thermal_die_handler ;
      self->die_notifier.priority = -1 ;
      register_die_notifier \( &self->die_notifier \) ;#), 'the oops notifier registered', 1],
+  # The dead-man chain's members: each handler set and registered at its
+  # driver's probe.
+  ['pic.c', 'pic_probe', rx(q#self->dms_notifier.notifier_call = pic_dms_handler ;
+     dms_notifier_chain_register \( &dms_notifier_list , &self->dms_notifier \) ;#),
+    "the PIC's dead man's switch handler registered", 1],
+  ['head.c', 'head_probe', rx(q#self->dms_notifier.notifier_call = head_dms_handler ;
+     dms_notifier_chain_register \( &dms_notifier_list , &self->dms_notifier \) ;#),
+    "the head's dead man's switch handler registered", 1],
+  ['thermal.c', 'thermal_probe', rx(q#self->dms_notifier.notifier_call = thermal_dms_handler ;
+     dms_notifier_chain_register \( &dms_notifier_list , &self->dms_notifier \) ;#),
+    "the thermal loop's dead man's switch handler registered", 1],
   ['pic.c', 'pic_bus_op_zero', rx(q#static const pic_value zeros \[ PIC_NUM_OUTPUT_REGISTERS \] = \{ 0 \} ;
      return pic_write_range_locked \( spi_get_drvdata \( ctx \) , ctx , PIC_FIRST_OUTPUT_REGISTER ,
        PIC_NUM_OUTPUT_REGISTERS , zeros \) ;#), 'every output written zero'],
@@ -303,6 +716,10 @@ my %tables = (
                               lens_off => 'head_op_lens_off', laser_off => 'head_op_laser_off',
                               uv_off => 'head_op_uv_off' },
   'pic.c:pic_bus_ops' => { pre_close => 'pic_bus_op_zero' },
+  'glowforge.c:pic_settle_ops' => { set => 'pic_settle_set', get => 'param_get_uint' },
+  'cnc.c:cnc_cmd_ops' => { map { $_ => "cnc_op_$_" } qw(lock unlock mutex_lock mutex_unlock stop_request
+                           state decel to_idle driver_stop shutdown_pins rail_off power_on power_off
+                           live_faults triggered_fatal ignored reboot_stopped clear_faults note) },
 );
 
 # The calls no #define may name, besides every name a held text holds.
@@ -317,9 +734,143 @@ my @guarded_names = qw(
   i2c_smbus_write_byte_data i2c_smbus_write_word_data DEFINE_GPIO_ATTR
   unregister_die_notifier atomic_notifier_chain_unregister
   DIE_OOPS PIN_TEC PIN_WATER_HEATER PIN_WATER_PUMP
+  cnc_run cnc_stop cnc_halt cnc_disable cnc_enable
+  cnc_startup_pin_changes cnc_stop_pin_changes cnc_shutdown_pin_changes
 );
+
+# The dead man's close: what it calls ahead of its halt (cnc_state), and
+# the dead-man chain's handlers with every function of the module they
+# reach on their way to the safe state, held whole. Between the close's
+# start and the chain's last safing write no line at the console's level
+# is written unless a write fails: the handlers' own lines are info lines,
+# and the lines at warning level and above sit on a failed write's branch.
+# The chain's call is the blocking chain's own (notifiers.h, held below).
+my %chain_body = (
+  'cnc.c:cnc_state' => [rx(q#enum cnc_state ret ;
+    spin_lock_bh \( &self->status_lock \) ;
+    ret = self->status.state ;
+    spin_unlock_bh \( &self->status_lock \) ;
+    return ret ; \}#), "the dead man's close reads the state with no line ahead of its halt"],
+  'pic.c:pic_dms_handler' => [rx(q#struct pic \*self = container_of \( nb , struct pic , dms_notifier \) ;
+    struct spi_device \*spi = to_spi_device \( self->dev \) ;
+    pic_make_safe \( spi \) ;
+    return 0 ; \}#), "the PIC made safe at the dead man's switch"],
+  'pic.c:pic_make_safe' => [rx(q#static pic_value zeros \[ PIC_NUM_OUTPUT_REGISTERS \] = \{ 0 \} ;
+    pic_write_register_range \( spi , PIC_FIRST_OUTPUT_REGISTER , PIC_LAST_OUTPUT_REGISTER , \( char \* \) zeros , sizeof \( zeros \) \) ;
+    dev_info \( &spi->dev , \) ; \}#), "every PIC output zero, then an info line"],
+  'pic.c:pic_write_register_range' => [rx(q#struct pic \*self = spi_get_drvdata \( spi \) ;
+    int ret ;
+    int num_regs ;
+    if \( first_reg > last_reg \) \{ return -EINVAL ; \}
+    num_regs = last_reg-first_reg\+1 ;
+    if \( count != num_regs\*sizeof \( pic_value \) \) \{
+      dev_err \( &spi->dev , , num_regs\*sizeof \( pic_value \) , num_regs , count \) ;
+      return -EINVAL ; \}
+    ret = attr_levels_errno \( \( const pic_value \* \) buf , num_regs \) ;
+    if \( ret \) \{ return ret ; \}
+    mutex_lock \( &self->lock \) ;
+    ret = pic_write_range_locked \( self , spi , first_reg , num_regs , \( const pic_value \* \) buf \) ;
+    mutex_unlock \( &self->lock \) ;
+    return \( ret == 0 \) \? count : ret ; \}#), "a PIC range write: a line only for a wrong length"],
+  'pic.c:pic_write_range_locked' => [rx(q~size_t len = sizeof \( struct pic_transaction \) \*num_regs ;
+    void \*rx = NULL ;
+    int ret ;
+    int i ;
+    # if \w+
+    len \*= 2 ;
+    rx = self->rxbuf ;
+    # endif
+    # if \w+
+    pic_frame_verified_write \( self->txbuf , first_reg , values , num_regs \) ;
+    # else
+    for \( i = 0 ; i < num_regs ; i\+\+ \) \{
+      pic_frame_write \( &self->txbuf \[ i \] , first_reg\+i , values \[ i \] \) ; \}
+    # endif
+    self->rxbuf_size = len ;
+    ret = pic_transfer \( self , spi , self->txbuf , rx , len \) ;
+    # if \w+
+    if \( ret == 0 \) \{
+      for \( i = 0 ; i < num_regs ; i\+\+ \) \{
+        pic_value expected = values \[ i \] ;
+        pic_value actual = self->rxbuf \[ num_regs\+i \] \.value ;
+        if \( actual != expected \) \{
+          dev_err \( &spi->dev , , expected , first_reg\+i , actual \) ;
+          ret = -EIO ;
+          break ; \} \} \}
+    # endif
+    return ret ; \}~), "a PIC write read back: a line only for a register that reads back another value"],
+  'pic.c:pic_transfer' => [rx(q#lockdep_assert_held \( &self->lock \) ;
+    return pic_bus_transfer \( &self->bus , &pic_bus_ops , spi , tx , rx , len \) ; \}#), "a PIC transfer by the bus's rules"],
+  'pic.c:pic_spi_xfer' => [rx(q#struct spi_device \*spi = ctx ;
+    struct spi_transfer x = \{ 0 \} ;
+    unsigned int settle = READ_ONCE \( pic_settle_us \) ;
+    x\.tx_buf = tx ; x\.rx_buf = rx ; x\.len = len ;
+    x\.word_delay\.value = \w+ ; x\.word_delay\.unit = SPI_DELAY_UNIT_USECS ;
+    x\.delay\.value = \w+ ; x\.delay\.unit = SPI_DELAY_UNIT_USECS ;
+    while \( settle \) \{
+      unsigned int step = settle > 50 \? 50 : settle ;
+      udelay \( step \) ;
+      settle -= step ; \}
+    return spi_sync_transfer \( spi , &x , 1 \) ; \}#), "the PIC's SPI transfer after its settle"],
+  'head.c:head_op_say' => [rx(q#struct head_data \*self = ctx ;
+    dev_info \( self->dev , \) ; \}#), "the head's safe state named in an info line"],
+  'head.c:head_io_read_byte' => [rx(q#return i2c_smbus_read_byte_data \( ctx , reg \) ; \}#), "the head's byte read back"],
+  'head.c:head_io_read_word' => [rx(q#return i2c_smbus_read_word_data \( ctx , reg \) ; \}#), "the head's word read back"],
+  'head.c:head_io_pause' => [rx(q#msleep \( ms \) ; \}#), "the pause between a held write's tries"],
+  'head.c:head_write_report' => [rx(q#if \( ret > 1 \) dev_notice_ratelimited \( &client->dev , , reg , value , ret \) ;
+    else if \( ret < 0 \) dev_warn_ratelimited \( &client->dev , , reg , value , \w+ , got , ret \) ;
+    return ret < 0 \? ret : 0 ; \}#), "a held write that took a retry named at notice level, one that never held at warning level"],
+  'thermal.c:thermal_dms_handler' => [rx(q#struct thermal \*self = container_of \( nb , struct thermal , dms_notifier \) ;
+    thermal_make_safe \( self \) ;
+    return 0 ; \}#), "the heat sources made safe at the dead man's switch"],
+  'thermal.c:thermal_make_safe' => [rx(q#thermal_safe_state \( &thermal_safe_ops , self , &self->leases \) ; \}#), "the thermal loop's safe state"],
+  'io.c:io_change_pins' => [rx(q#int i ;
+    const struct pin_change \*changes = change_set->changes ;
+    for \( i = 0 ; i < change_set->len ; i\+\+ \) \{
+      pin_id pid = changes \[ i \] \.pid ;
+      if \( likely \( pid >= 0 && pid < ngpios \) \) \{
+        u8 value = changes \[ i \] \.value ;
+        if \( likely \( value != \w+ \) \) \{ gpio_direction_output \( gpios \[ pid \] , value \) ; \}
+        else \{ gpio_direction_input \( gpios \[ pid \] \) ; \}
+      \} else \{ pr_err \( , pid \) ; \} \} \}#), "a pin set applied entry by entry: a line only for an entry out of range"],
+);
+for my $key (sort keys %chain_body) {
+  die "teardown_lint: $key is in two tables" if exists $hook_body{$key};
+  $hook_body{$key} = $chain_body{$key};
+}
+# notifiers.h's three dms names, each the blocking chain's own call.
+push @define_whole,
+  ['notifiers.h', 'dms_notifier_chain_register', rx(q~^ blocking_notifier_chain_register$~),
+    "the dead man's switch's handlers registered on the blocking chain"],
+  ['notifiers.h', 'dms_notifier_chain_unregister', rx(q~^ blocking_notifier_chain_unregister$~),
+    "the dead man's switch's handlers unregistered from the blocking chain"],
+  ['notifiers.h', 'dms_notifier_call_chain', rx(q~^ blocking_notifier_call_chain$~),
+    "the dead man's close calls every handler on the blocking chain"];
+push @guarded_names, qw(dms_notifier_chain_register dms_notifier_chain_unregister dms_notifier_call_chain);
+
 my %guarded = map { $_ => 1 } @guarded_names, keys %held_ids;
 delete $guarded{DEFINE_GPIO_ATTR};     # its one definition, checked below
+# The command attributes' two macros: each defined once, held below.
+delete $guarded{$_} for qw(DEFINE_COMMAND_ATTR _DEFINE_COMMAND_ATTR);
+# cnc_api.c's driver-data macro, which every fop starts with: defined once,
+# held whole below.
+delete $guarded{DEV_SELF_FROM_FILP};
+
+# A guarded name a header may #define: the name's one definition, in the
+# header that owns it. Any other #define of a guarded name in a header the
+# drivers include, in either case, would change what a held text means
+# with the text in place.
+my %header_defines = (
+  CNC_FATAL_FAULTS => 'cnc_backtrack.h',
+  CNC_INTERLOCK_SWITCHES_PROP => 'cnc_interlock.h',
+  NUM_STEPPER_FAULT_SIGNALS => 'cnc_pins.h',
+  DEFINE_DEVICE_ATTR => 'device_attr.h',
+  (map { $_ => 'head_private.h' } qw(HEAD_REG_BITS_SET HEAD_REG_BITS_CLEAR HEAD_REG_RW_GRP HEAD_REG_RW_Z_ENABLE
+     HEAD_REG_RW_Z_CURRENT HEAD_REG_RW_Z_MODE HEAD_REG_UV_LED HEAD_REG_MSR_LASER)),
+  (map { $_ => 'uapi/glowforge.h' } qw(PULSE_DEVICE_PATH ATTR_RUN ATTR_STOP ATTR_HALT ATTR_DISABLE ATTR_ENABLE
+     ATTR_Z_STEP ATTR_LASER_LATCH ATTR_LASER_LATCH_COOLING ATTR_STREAMING)),
+  (map { $_ => 'notifiers.h' } qw(dms_notifier_chain_register dms_notifier_chain_unregister dms_notifier_call_chain)),
+);
 
 # The lease rules thermal.c reaches only through thermal_safe.h.
 my $lease_rule = qr/\b(heater_lease_write|heater_lease_store|heater_lease_tick|heater_pwm_edge|tec_lease_write|tec_store_level)\s*\(/;
@@ -436,8 +987,7 @@ sub enclosing {
 }
 
 my @files = qw(glowforge.c cnc.c cnc_api.c cnc_buffer.c cnc_interlock.c cnc_pins.c
-               head.c head_api.c pic.c thermal.c);
-my @private = qw(cnc_private.h head_private.h pic_private.h thermal_private.h);
+               head.c head_api.c pic.c pic_api.c thermal.c io.c);
 my (%text, %funcs, %regions);
 for my $file (@files) {
   $text{$file} = read_src($file);
@@ -465,12 +1015,31 @@ for my $file (@files) {
     push @errors, sprintf("%s:%d: the shut-down mark reached through offsetof", $file, line_of($t, $-[0]));
   }
 }
-for my $file (@private) {
-  my $t = read_src($file);
-  while ($t =~ /^[ \t]*#[ \t]*define[ \t]+([a-z_]\w*)/mg) {
-    my $name = $1;
-    push @errors, sprintf("%s:%d: #define of %s, a name this lint reads", $file, line_of($t, $-[0]), $name)
-      if $guarded{$name};
+{
+  my %owned;
+  for my $path (sort(glob("$dir/*.h"), glob("$dir/uapi/*.h"))) {
+    (my $file = $path) =~ s{^\Q$dir\E/}{};
+    my $t = read_src($file);
+    while ($t =~ /^[ \t]*#[ \t]*define[ \t]+(\w+)/mg) {
+      my $name = $1;
+      next unless $guarded{$name};
+      next if ($header_defines{$name} // '') eq $file && !$owned{$name}++;
+      push @errors, sprintf("%s:%d: #define of %s, a name this lint reads", $file, line_of($t, $-[0]), $name);
+    }
+  }
+  for my $name (sort keys %header_defines) {
+    push @errors, "$header_defines{$name}: no #define of $name, which the lint's table says it owns"
+      unless $owned{$name};
+  }
+  # The command attributes' file names are what every feeder writes, and
+  # what the commands' store reads its rule by.
+  my %attr_file = (ATTR_RUN => 'run', ATTR_STOP => 'stop', ATTR_HALT => 'halt', ATTR_DISABLE => 'disable',
+                   ATTR_ENABLE => 'enable');
+  my $uapi = read_src('uapi/glowforge.h');
+  for my $name (sort keys %attr_file) {
+    my @is = $uapi =~ /^[ \t]*#[ \t]*define[ \t]+\Q$name\E[ \t]+(\w+)[ \t]*$/mg;
+    push @errors, "uapi/glowforge.h: $name is not the file name $attr_file{$name}"
+      unless @is == 1 && $is[0] eq $attr_file{$name};
   }
 }
 
@@ -488,6 +1057,27 @@ while ($text{'glowforge.c'} =~ /\bstatic\s+struct\s+(?:platform|i2c|spi)_driver\
   push @errors, "glowforge.c: the driver $name names .shutdown more than once" if @hook > 1;
   push @errors, "glowforge.c: the driver ${name}'s .shutdown is $hook[0], not $hooks{$name}"
     if @hook && $hook[0] ne $hooks{$name};
+  # No driver can be unbound through its own sysfs files.
+  my @sba = $init =~ /\.suppress_bind_attrs\s*=\s*(\w+)/g;
+  push @errors, "glowforge.c: the driver $name does not set .suppress_bind_attrs = true once"
+    unless @sba == 1 && $sba[0] eq 'true';
+}
+# The stepper driver's remove frees the fault IRQs and kills their tasklet
+# before it stops the engine or releases a GPIO or the channel.
+{
+  my $f = $funcs{'cnc.c'}{'cnc_remove'};
+  if (!defined $f) {
+    push @errors, 'cnc.c: no function cnc_remove';
+  } else {
+    my $rb = $f->{body};
+    my $free = $rb =~ /\bcnc_free_fault_irqs\s*\(\s*self\s*\)\s*;\s*tasklet_kill\s*\(\s*&self->fault_tasklet\s*\)\s*;/ ? $-[0] : -1;
+    my @first = map { $rb =~ /\b\Q$_\E\b/ ? $-[0] : length($rb) } qw(epit_stop io_release_gpios sdma_put_channel stepper_power_off);
+    my ($min) = sort { $a <=> $b } @first;
+    push @errors, 'cnc.c: cnc_remove does not free the fault IRQs, then kill their tasklet, before the hardware teardown'
+      unless $free >= 0 && $free < $min;
+    my $n = () = $rb =~ /\btasklet_kill\b/g;
+    push @errors, "cnc.c: cnc_remove kills the fault tasklet $n times, not once" unless $n == 1;
+  }
 }
 for my $name (sort keys %hooks) {
   push @errors, "glowforge.c: no driver $name" unless $seen{$name};
@@ -502,9 +1092,109 @@ for my $key (sort keys %hook_body) {
   }
   push @errors, "$file: ${func}'s body is not the text that carries its rule: $rule"
     unless $f->{body} =~ /^\{\s*$pat\s*$/;
+  if (my $sig = $hook_sig{$key}) {
+    push @errors, "$file: ${func}'s header is not the one its held body reads its parameters from: $rule"
+      unless substr($text{$file}, $f->{def}, $f->{start} - $f->{def}) =~ /^\s*$sig\s*$/;
+  }
   push @errors, sprintf("%s:%d: %s sits inside an #if region (%s)", $file, line_of($text{$file}, $f->{def}), $func, $rule)
     if in_regions($f->{def}, @{$regions{$file}}) || in_regions($f->{start}, @{$regions{$file}});
 }
+
+# The file-scope texts: each once, at file scope, outside every #if region.
+for my $ft (@file_texts) {
+  my ($file, $pat, $what) = @$ft;
+  my $t = $text{$file};
+  my $n = 0;
+  while ($t =~ /$pat/g) {
+    my $at = $-[0];
+    $n++;
+    push @errors, sprintf("%s:%d: %s sits inside an #if region", $file, line_of($t, $at), $what)
+      if in_regions($at, @{$regions{$file}});
+    push @errors, sprintf("%s:%d: %s sits inside a function", $file, line_of($t, $at), $what)
+      if grep { within($_, $at) } values %{$funcs{$file}};
+  }
+  push @errors, "$file: $what is found $n times, not once" unless $n == 1;
+}
+# The one-call stores: each macro defined once, its store that one call.
+for my $dt (@define_texts) {
+  my ($file, $macro, $pat, $what) = @$dt;
+  my $t = $text{$file};
+  my @defs;
+  while ($t =~ /^[ \t]*#[ \t]*define[ \t]+\Q$macro\E\b([^\n]*)$/mg) {
+    push @defs, [$1, $-[0]];
+  }
+  if (@defs != 1) {
+    push @errors, sprintf("%s: %s is defined %d times, not once", $file, $macro, scalar @defs);
+    next;
+  }
+  my ($line, $at) = @{$defs[0]};
+  my $n = () = $line =~ /$pat/g;
+  push @errors, "$file: ${macro}'s store is not the one call that carries its rule: $what" unless $n == 1;
+  my $stores = () = $line =~ /##\s*_store\b/g;
+  push @errors, "$file: $macro defines a store besides its one call: $what" unless $stores == 2;
+  push @errors, sprintf("%s:%d: %s sits inside an #if region", $file, line_of($t, $at), $macro)
+    if in_regions($at, @{$regions{$file}});
+}
+for my $dw (@define_whole) {
+  my ($file, $macro, $pat, $what) = @$dw;
+  # A header's macro sits in its include guard; %header_ifs holds the
+  # header's conditionals instead.
+  my $t = $text{$file} // read_src($file);
+  my @defs;
+  while ($t =~ /^[ \t]*#[ \t]*define[ \t]+\Q$macro\E\b([^\n]*)$/mg) {
+    push @defs, [$1, $-[0]];
+  }
+  if (@defs != 1) {
+    push @errors, sprintf("%s: %s is defined %d times, not once", $file, $macro, scalar @defs);
+    next;
+  }
+  my ($line, $at) = @{$defs[0]};
+  push @errors, "$file: $macro is not the text that carries its rule: $what" unless $line =~ /$pat/;
+  push @errors, sprintf("%s:%d: %s sits inside an #if region", $file, line_of($t, $at), $macro)
+    if $regions{$file} && in_regions($at, @{$regions{$file}});
+}
+for my $file (sort keys %header_ifs) {
+  my $t = read_src($file);
+  my $n = () = $t =~ /^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b/mg;
+  push @errors, "$file: $n preprocessor conditionals, not $header_ifs{$file} (its include guard and its kernel-or-host includes)"
+    unless $n == $header_ifs{$file};
+  # Inside the include guard, a conditional holds #include lines only: a
+  # macro defined one way for the kernel and another for the host would
+  # differ with the count in place.
+  my ($depth, $ln) = (0, 0);
+  for my $line (split /\n/, $t, -1) {
+    $ln++;
+    if ($line =~ /^[ \t]*#[ \t]*(?:if|ifdef|ifndef)\b/) {
+      $depth++;
+      next;
+    }
+    if ($line =~ /^[ \t]*#[ \t]*endif\b/) {
+      $depth--;
+      next;
+    }
+    next if $depth < 2 || $line =~ /^[ \t]*(?:#[ \t]*(?:include|else)\b.*)?$/;
+    push @errors, "$file:$ln: a kernel-or-host conditional holds more than #include lines";
+  }
+}
+for my $file (sort keys %reach) {
+  for my $name (sort keys %{$reach{$file}}) {
+    my $n = () = $text{$file} =~ /\b\Q$name\E\b/g;
+    push @errors, "$file: $name is named $n times, not $reach{$file}{$name} (its definition and its callers)"
+      unless $n == $reach{$file}{$name};
+  }
+}
+for my $name (sort keys %reach_nowhere_else) {
+  my %ok = map { $_ => 1 } @{$reach_nowhere_else{$name}};
+  for my $path (sort glob("$dir/*.c")) {
+    (my $file = $path) =~ s{.*/}{};
+    next if $ok{$file};
+    my $t = $text{$file} // read_src($file);
+    push @errors, sprintf("%s:%d: %s named outside %s", $file, line_of($t, $-[0]), $name,
+                          join(' and ', @{$reach_nowhere_else{$name}}))
+      while $t =~ /\b\Q$name\E\b/g;
+  }
+}
+push @errors, "$_: a held header names no function the lint holds whole" for grep { !$hook_body{$_} } sort keys %hook_sig;
 
 # Each text the table names: a statement of its own, in plain blocks only
 # (or the one header its row names), no goto past it, outside every #if
@@ -644,12 +1334,14 @@ for my $key (sort keys %tables) {
 # no refusal reached only by the helpers the rules allow.
 {
   my $stop = $funcs{'cnc.c'}{cnc_stop_for_shutdown};
+  my $oops = $funcs{'cnc.c'}{cnc_die_handler};
   for my $file (grep { /^cnc/ } @files) {
     my $t = $text{$file};
-    while ($t =~ /\bshut_down\s*(?:[-+*\/|&^]?=(?!=)|\+\+|--)/g) {
+    while ($t =~ /\bshut_down\s*\)*\s*(?:[-+*\/|&^]?=(?!=)|\+\+|--)/g) {
       my $at = $-[0];
-      next if $file eq 'cnc.c' && within($stop, $at);
-      push @errors, sprintf("%s:%d: the shut-down mark written outside cnc_stop_for_shutdown", $file, line_of($t, $at));
+      next if $file eq 'cnc.c' && (within($stop, $at) || within($oops, $at));
+      push @errors, sprintf("%s:%d: the shut-down mark written outside cnc_stop_for_shutdown and the oops handler",
+                            $file, line_of($t, $at));
     }
     while ($t =~ /&\s*[\w.>-]*\bshut_down\b/g) {
       push @errors, sprintf("%s:%d: the shut-down mark's address taken", $file, line_of($t, $-[0]));
@@ -775,6 +1467,7 @@ if (@errors) {
   printf STDERR "teardown_lint: %d problem(s)\n", scalar @errors;
   exit 1;
 }
-printf "teardown_lint: %d shutdown hooks, %d functions whole, %d required texts, %d tables, the leases, the pins, the marks, the head's writes and the crash notifiers in order\n",
-  scalar keys %hooks, scalar keys %hook_body, scalar @must, scalar keys %tables;
+printf "teardown_lint: %d shutdown hooks, %d functions whole, %d required texts, %d file texts, %d one-call stores, %d tables, the leases, the pins, the marks, the head's writes and the crash notifiers in order\n",
+  scalar keys %hooks, scalar keys %hook_body, scalar @must, scalar @file_texts, scalar @define_texts,
+  scalar keys %tables;
 exit 0;

@@ -25,6 +25,8 @@
 #define KERNEL_SRC_CNC_PINS_H_
 
 #include "io.h"
+#include "cnc_sdma_pins.h"
+#include "uapi/glowforge.h"
 
 enum {
   PIN_X_ENABLE,
@@ -100,8 +102,26 @@ extern const struct pin_change_set *cnc_shutdown_pin_changes;
 extern const pin_set cnc_sdma_pin_set;
 
 /**
+ * Each pin the SDMA script drives, with the bit of the GPIO data register
+ * the script writes for it (cnc_sdma_pins.h): the probe checks the device
+ * tree against these.
+ */
+struct cnc_sdma_pin {
+  pin_id pid;
+  u32 bit;
+};
+extern const struct cnc_sdma_pin cnc_sdma_pins[CNC_SDMA_NUM_PINS];
+
+/**
  * Array of pin configurations.
  */
 extern const struct pin_config pin_configs[NUM_GPIO_PINS];
+
+/**
+ * The stepper drivers' fault lines (active low), indexed by fault line
+ * (enum fault_condition, uapi/glowforge.h): the pin each one is read on.
+ */
+#define NUM_STEPPER_FAULT_SIGNALS 3
+extern const pin_id stepper_fault_gpios[NUM_STEPPER_FAULT_SIGNALS];
 
 #endif

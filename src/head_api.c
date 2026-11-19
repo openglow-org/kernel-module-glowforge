@@ -24,6 +24,7 @@
 
 #include "head_private.h"
 #include "head_format.h"
+#include "attr_parse.h"
 #include "device_attr.h"
 #include "uapi/glowforge.h"
 
@@ -70,11 +71,10 @@ static ssize_t head_write_dword_ascii(struct device *dev, int reg, const char *b
   if (count >= PAGE_SIZE)
     return -E2BIG;
 
-  if (sscanf(buf, "%hu", &new_value) != 1)
-    return -EINVAL;
-
-  if (new_value > 0x03ff)
-    return -EINVAL;
+  /* 0 to 1023, read whole (attr_parse.h). */
+  ret = attr_parse_level(buf, count, &new_value);
+  if (ret)
+    return ret;
 
   ret = head_write_word_held(client, reg, new_value);
   return (ret >= 0) ? count : ret;
@@ -150,14 +150,22 @@ static ssize_t head_read_byte_ascii(struct device *dev, int reg, char *buf)
     return head_read_bit_ascii(dev, reg, bit, buf); } \
   static DEVICE_ATTR(name, S_IRUSR, name##_show, NULL)
 
+/* A head bit's write: exactly 0 or 1 (attr_parse_bit), through the
+ * refusal (head_write_bit_ascii). */
+static ssize_t head_write_bool_ascii(struct device *dev, int reg, int bit, const char *buf, size_t count)
+{
+  int on;
+  ssize_t ret = attr_parse_bit(buf, count, &on);
+  if (ret) { return ret; }
+  ret = head_write_bit_ascii(dev, reg, bit, on);
+  return (ret < 0) ? ret : count;
+}
+
 #define DEFINE_HEAD_RW_BOOL_ATTR(name, reg, bit) \
   static ssize_t name##_show(struct device *dev, struct device_attribute *attr, char *buf) { \
     return head_read_bit_ascii(dev, reg, bit, buf); } \
   static ssize_t name##_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count) { \
-    if (count < 1) { return -EINVAL; } \
-    char ch = *buf; if (ch != '0' && ch != '1') { return -EINVAL; } \
-    ssize_t ret = head_write_bit_ascii(dev, reg, bit, ch == '1'); \
-    return (ret < 0) ? ret : count; } \
+    return head_write_bool_ascii(dev, reg, bit, buf, count); } \
   static DEVICE_ATTR(name, S_IRUSR | S_IWUSR, name##_show, name##_store)
 
 #define DEFINE_HEAD_RO_DWORD_ATTR(name, reg) \
@@ -186,7 +194,6 @@ DEFINE_HEAD_RO_DWORD_ATTR(ATTR_PURGE_CURRENT, HEAD_REG_PURGE_AIR_CUR);
 DEFINE_HEAD_RO_DWORD_ATTR(ATTR_BEAM_DETECT_ANALOG, HEAD_REG_BEAM_DET_ANA);
 DEFINE_HEAD_RO_DWORD_ATTR(ATTR_BEAM_SAMPLES, HEAD_REG_BEAM_SAMPLES);
 DEFINE_HEAD_RO_DWORD_ATTR(ATTR_BEAM_BASELINE, HEAD_REG_BEAM_BASELINE);
-DEFINE_HEAD_RO_DWORD_ATTR(ATTR_HEAD_DAC, HEAD_REG_DAC);
 DEFINE_HEAD_RO_BYTE_ATTR(ATTR_HEAD_FLAGS, HEAD_REG_RO_GRP);
 
 DEFINE_HEAD_RW_DWORD_ATTR(ATTR_AIR_ASSIST_PWM, HEAD_REG_AIR_ASSIST_PWM);
@@ -227,7 +234,6 @@ static struct attribute *head_attrs[] = {
   DEV_ATTR_PTR(ATTR_BEAM_BASELINE),
   DEV_ATTR_PTR(ATTR_BEAM_COEFFS),
   DEV_ATTR_PTR(ATTR_HEAD_FLAGS),
-  DEV_ATTR_PTR(ATTR_HEAD_DAC),
   DEV_ATTR_PTR(ATTR_AIR_ASSIST_PWM),
   DEV_ATTR_PTR(ATTR_WHITE_LED),
   DEV_ATTR_PTR(ATTR_UV_LED),

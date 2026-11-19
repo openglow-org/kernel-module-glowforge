@@ -89,6 +89,29 @@ static inline uint32_t cnc_ramp_accel_next(uint32_t freq, uint32_t delta,
   return *done ? step_freq : next;
 }
 
+/** Where a controlled stop's deceleration starts (cnc_decel_from). */
+enum cnc_decel_from {
+  CNC_DECEL_UNDER_WAY,  /* a deceleration already under way: nothing changes */
+  CNC_DECEL_FROM_STEP,  /* at speed: it falls from the step frequency */
+  CNC_DECEL_FROM_RAMP   /* during the acceleration: from the frequency it reached */
+};
+
+/**
+ * A controlled stop's start, from the ramp's flags (@accelerating,
+ * @decelerating): a deceleration already under way goes on as it is; a
+ * stop during the acceleration starts the deceleration there, from the
+ * frequency the acceleration reached, so the step frequency never jumps
+ * up; a stop at speed starts it from the step frequency. The caller parks
+ * FIRE as a deceleration starts.
+ */
+static inline enum cnc_decel_from cnc_decel_from(bool accelerating, bool decelerating)
+{
+  if (decelerating) {
+    return CNC_DECEL_UNDER_WAY;
+  }
+  return accelerating ? CNC_DECEL_FROM_RAMP : CNC_DECEL_FROM_STEP;
+}
+
 /**
  * Bytes a resume's acceleration plays below @step_freq: one update
  * interval at each frequency from the floor up, each counted whole, until

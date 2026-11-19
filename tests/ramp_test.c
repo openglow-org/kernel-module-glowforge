@@ -16,7 +16,10 @@
  *   - a resume whose lead ends inside that acceleration is refused, and a
  *     lead of 0 (forward with the laser off) never is;
  *   - the bytes a deceleration plays, as the ramp timer plays it: the step
- *     frequency's interval, each saturating step's, and the floor's.
+ *     frequency's interval, each saturating step's, and the floor's;
+ *   - a controlled stop's start: a stop during the acceleration starts the
+ *     deceleration from where the ramp is, a stop at speed from the step
+ *     frequency, and a stop during a deceleration changes nothing.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -114,8 +117,19 @@ static void test_decel_length(void)
   CHECK(cnc_ramp_decel_bytes(10000u, 0u) == ~(uint32_t)0u);
 }
 
+/* A stop during the acceleration ramp starts the deceleration there, from
+ * the frequency the ramp reached; a stop at speed from the step frequency;
+ * a stop during a deceleration changes nothing. */
+static void test_decel_start(void)
+{
+  CHECK(cnc_decel_from(true, false) == CNC_DECEL_FROM_RAMP);
+  CHECK(cnc_decel_from(false, false) == CNC_DECEL_FROM_STEP);
+  CHECK(cnc_decel_from(false, true) == CNC_DECEL_UNDER_WAY);
+}
+
 int main(void)
 {
+  test_decel_start();
   test_decel_saturates_at_the_floor();
   test_accel_is_clamped_at_the_step_frequency();
   test_accel_length();

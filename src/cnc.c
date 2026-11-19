@@ -30,6 +30,7 @@
 
 #include "cnc_private.h"
 #include "cnc_backtrack.h"
+#include "cnc_cmd.h"
 #include "cnc_feed.h"
 #include "cnc_ramp.h"
 #include "io.h"
@@ -52,14 +53,6 @@
 
 /** Module parameters */
 extern int cnc_enabled;
-
-/**
- * If 1, the module starts up in the DISABLED state when it's loaded, and does
- * not enable the 40V supply.
- * If 0, the module starts up in the IDLE state when it's loaded, and enables
- * the 40V supply.
- */
-#define INITIAL_STATE_DISABLED  1
 
 /** Minimum, maximum, and default step frequencies. */
 #define STEP_FREQUENCY_MIN      1000
@@ -135,29 +128,6 @@ static const struct pwm_channel_config laser_pwm_config = {
   "laser-pwm", BITS_TO_PERIOD_NS(LASER_PWM_BITS)
 };
 
-#define NUM_STEPPER_FAULT_SIGNALS 3
-
-static const pin_id stepper_fault_gpios[NUM_STEPPER_FAULT_SIGNALS] = {
-  [FAULT_X]  = PIN_X_FAULT,
-  [FAULT_Y1] = PIN_Y1_FAULT,
-  [FAULT_Y2] = PIN_Y2_FAULT
-};
-
-/**
- * Every stepper fault is fatal: the driver stops immediately and enters the
- * FAULT state. (A non-fatal class would take a controlled deceleration into
- * IDLE instead; none is defined.)
- */
-static const u32 fatal_fault_conditions =
-  (1 << FAULT_X) |
-  (1 << FAULT_Y1) |
-  (1 << FAULT_Y2);
-#define FAULT_IS_FATAL(num) (fatal_fault_conditions & (1<<(num)))
-
-#define FAULT_DEV_ID_FROM_CNC_AND_SIGNAL(dr, s) (void *)(((u32)dr) | (s & 3U))
-#define CNC_FROM_FAULT_DEV_ID(dev_id) (struct cnc *)((u32)(dev_id) & (~3U))
-#define SIGNAL_FROM_FAULT_DEV_ID(dev_id) ((u32)(dev_id) & 3U)
-
 static const u32 sdma_script[] = {
   /* Assembled from asm/sdma.asm by tools/sdma_asm.pl at build time (see
    * Makefile). Edit the .asm; never hand-edit the generated header. */
@@ -190,6 +160,39 @@ static u32 laser_inhibit_bits(struct cnc *self)
          (1 << PIN_FROM_GPIO(self->gpios[PIN_LASER_ON_HEAD]));
 }
 
+/* The GPIO data register the script writes, from the device tree: every
+ * line the script drives on one controller, at the bit the script writes
+ * for it (cnc_sdma_pins.h), by its tree offset and its GPIO number. The
+ * register address is that controller's own. Any disagreement fails the
+ * probe, naming the line. */
+static int cnc_sdma_bank(struct cnc *self, struct device_node *np)
+{
+  struct cnc_sdma_slot slots[CNC_SDMA_NUM_PINS];
+  unsigned int i, bad;
+  int ret;
+
+  for (i = 0; i < CNC_SDMA_NUM_PINS; i++) {
+    const struct cnc_sdma_pin *p = &cnc_sdma_pins[i];
+    ret = io_pin_bank_offset(np, pin_configs[p->pid].name, &slots[i].bank, &slots[i].offset);
+    if (ret) {
+      dev_err(self->dev, "\"%s\": cannot read its GPIO controller from the device tree: %d",
+              pin_configs[p->pid].name, ret);
+      return ret;
+    }
+    slots[i].gpio_bit = PIN_FROM_GPIO(self->gpios[p->pid]);
+    slots[i].want = p->bit;
+  }
+  ret = cnc_sdma_slots_errno(slots, CNC_SDMA_NUM_PINS, &self->sdma_gpio_bank, &bad);
+  if (ret) {
+    dev_err(self->dev, "\"%s\" is at offset %u (gpio%d) of the GPIO controller at %#x; the "
+            "pulse script writes bit %u of the controller at %#x",
+            pin_configs[cnc_sdma_pins[bad].pid].name, slots[bad].offset,
+            self->gpios[cnc_sdma_pins[bad].pid], slots[bad].bank, slots[bad].want, slots[0].bank);
+  }
+  return ret;
+}
+
+
 static int load_sdma_script(struct cnc *self)
 {
   int ret;
@@ -206,7 +209,7 @@ static int load_sdma_script(struct cnc *self)
       [7] = sdma_context_address_for_channel(self->sdma_ch_num)
     },
     .pda = epit_status_register_address(self->epit),
-    .mda = io_base_address(self->gpios, NUM_GPIO_PINS, cnc_sdma_pin_set),
+    .mda = self->sdma_gpio_bank,
     .ms = 0x00000000, /* source and destination address frozen; start in read mode */
     .ps = 0x000c0400, /* destination address frozen; 32-bit write size; start in write mode */
     .SDMA_CTX_LASER_INHIBIT = 0,
@@ -339,38 +342,25 @@ int cnc_set_step_frequency(struct cnc *self, u32 freq)
 }
 
 
-/* Powers on the steppers without checking fault states */
-static void stepper_power_on_unchecked(struct cnc *self)
+/* Powers on the steppers without checking fault states. 0 once the 40 V
+ * rail reads on, else the regulator's error (-EIO for a rail that reads
+ * off after an enable that answered success). May sleep. */
+static int stepper_power_on_unchecked(struct cnc *self)
 {
+  int ret = 0;
   if (!regulator_is_enabled(self->supply_40v)) {
-    if (regulator_enable(self->supply_40v)) {
-      dev_err(self->dev, "unable to enable 40V supply");
+    ret = regulator_enable(self->supply_40v);
+    if (ret) {
+      dev_err(self->dev, "unable to enable 40V supply: %d", ret);
     } else {
       dev_info(self->dev, "40V on");
     }
   }
   io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_startup_pin_changes);
-}
-
-
-static int _stepper_power_on(struct cnc *self, int faults)
-{
-  /* Don't power on the steppers if the drivers are asserting a fault. */
-  /* (It's possible that *enabling* the steppers and the 40V supply could */
-  /* trigger a fault, but in that case, they'll be disabled immediately.) */
-  if (faults & fatal_fault_conditions) {
-    dev_err(self->dev, "driver(s) in fault state; not powering on");
-    return -1;
+  if (!ret && regulator_is_enabled(self->supply_40v) <= 0) {
+    ret = -EIO;
   }
-  stepper_power_on_unchecked(self);
-  return 0;
-}
-
-
-/* acquires status_lock */
-__maybe_unused static int stepper_power_on(struct cnc *self)
-{
-  return _stepper_power_on(self, cnc_triggered_faults(self));
+  return ret;
 }
 
 
@@ -392,6 +382,15 @@ static void stepper_power_off(struct cnc *self)
 {
   stepper_supply_off(self);
   io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+}
+
+
+/* Why nothing moves once the driver is marked shut down (the reboot stop,
+ * or an oops the kernel goes on from): said at every enable and run start
+ * the mark refuses. Rate-limited: a controller retries. */
+static void cnc_say_shut_down(struct cnc *self)
+{
+  dev_err_ratelimited(self->dev, "refused: the stepper driver is shut down until a restart");
 }
 
 
@@ -418,8 +417,8 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
   /* Drive the outputs to their safe state. The 40 V supply itself is NOT
    * touched here: regulator calls may sleep, and _driver_stop runs under
    * status_lock and from atomic contexts (SDMA tasklet, fault tasklet,
-   * panic notifier). Callers that disable (cnc_disable, deadman close)
-   * power the supply off after releasing the lock. */
+   * panic notifier). A disable (cnc_disable) powers the supply off after
+   * releasing the lock; the dead man's close halts, which leaves it on. */
   if (cnc_stop_takes_shutdown_pins(next_state, self->status.shut_down)) {
     io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
   }
@@ -518,12 +517,17 @@ static void _cnc_ramp_stop(struct cnc *self)
  */
 static void _cnc_decel_start(struct cnc *self)
 {
-  if (self->status.decelerating) {
+  /* From the ramp's flags (cnc_decel_from): a deceleration under way goes
+   * on; one that starts during the acceleration falls from the frequency
+   * it reached, so the step frequency does not jump; one at speed falls
+   * from the step frequency. */
+  enum cnc_decel_from from = cnc_decel_from(self->status.accelerating,
+                                            self->status.decelerating);
+  if (from == CNC_DECEL_UNDER_WAY) {
     return;
   }
   dev_dbg(self->dev, "starting deceleration");
-  if (!self->status.accelerating) {
-    /* Don't suddenly jump the step frequency if we're already accelerating */
+  if (from == CNC_DECEL_FROM_STEP) {
     self->ramp_step_freq = self->step_freq;
   }
   self->status.accelerating = false;
@@ -679,12 +683,11 @@ struct cnc_run_options {
 
 /**
  * The run start once it holds the claim (cnc_run_with_options): the lead
- * check, the run gate, the script check, the run's context, the power-on
- * and the idle duty, then the commit under status_lock. @stop_gen is the
- * stop generation the claim was taken at. A refused commit undoes the
- * speculative power-on before it returns; the caller gives the claim back
- * after that, so no other start can begin between the refusal and the
- * undo.
+ * check, the run gate, the script check, the run's context and the idle
+ * duty, then the commit under status_lock. @stop_gen is the stop
+ * generation the claim was taken at. Nothing here powers the steppers or
+ * the 40 V rail: a run starts from idle, where the enable left them on, so
+ * a refused commit has nothing to undo.
  */
 static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
                            unsigned int stop_gen)
@@ -692,7 +695,7 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
   uint32_t regs[3];
   u32 laser_inhibit;
   uint32_t num_steps = opts.num_steps;
-  bool was_powered, faulted;
+  bool faulted;
   int ret;
 
   /* A resume's laser-off lead must outlast its acceleration at the step
@@ -800,17 +803,14 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
    * data runs out, before it signals. */
   WRITE_ONCE(*self->sdma_mailbox, 0);
 
-  /* Power the steppers BEFORE taking the status lock: regulator operations
-   * may sleep (regulator rdev mutex), so they must never run under
-   * spin_lock_bh. The fault check below still gates the actual run start;
-   * if a fault raced in, we compensate by powering back off, but only if
-   * the steppers were off when we entered. A plain run resets the laser
-   * PWM to zero duty in the register itself: the power bytes of earlier
-   * runs wrote it past the PWM framework, which still holds the duty it
-   * last applied and would skip a request for that same duty. The script
-   * is parked, so nothing else writes the register now. */
-  was_powered = (regulator_is_enabled(self->supply_40v) > 0);
-  stepper_power_on_unchecked(self);
+  /* A run starts from idle only, where the enable left the 40 V rail on and
+   * the steppers powered: a run start touches neither, so the rail comes on
+   * at an enable and nowhere else, and a refused start leaves it as it
+   * was. A plain run resets the laser PWM to zero duty in the register
+   * itself: the power bytes of earlier runs wrote it past the PWM
+   * framework, which still holds the duty it last applied and would skip a
+   * request for that same duty. The script is parked, so nothing else
+   * writes the register now. */
   if (!opts.preserve_power) {
     io_pwm_write_sample(&self->laser_pwm, LASER_PWM_IDLE_SAMPLE);
   }
@@ -839,10 +839,11 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
                              self->status.state, self->status.engine_unknown,
                              self->status.shut_down);
   if (ret == -ESHUTDOWN) {
-    /* The reboot stop landed while this start powered the steppers: the
-     * shutdown pin set back, which holds the drivers off; the rail as this
-     * start left it. */
+    /* The reboot stop landed while this start ran: the shutdown pin set
+     * again, which holds the drivers off; the rail as the reboot stop left
+     * it. */
     io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+    cnc_say_shut_down(self);
   } else if (ret == -EPERM && self->status.triggered_faults) {
     dev_err(self->dev, "attempt to start in fault state");
   } else if (ret == -EPERM && faulted) {
@@ -894,10 +895,6 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
   }
   spin_unlock_bh(&self->status_lock);
   mutex_unlock(&self->pulsebuf_lock);
-
-  if (ret && ret != -ESHUTDOWN && !was_powered) {
-    stepper_power_off(self); /* undo the speculative power-on */
-  }
   return ret;
 }
 
@@ -905,8 +902,8 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
  * Used for run, backtrack, and resume.
  * Idle: start cutting if there is data
  * Running: do nothing
- * Disabled: enable the steppers and start cutting
- * Fault: do nothing (error state must be explicitly cleared)
+ * Disabled: refused (the steppers and the 40 V rail come on at an enable)
+ * Fault, underrun: refused (each must be explicitly cleared)
  *
  * A start first takes the claim (cnc_start_claim), under status_lock and
  * before anything about the run changes: while one start holds it, a
@@ -933,6 +930,8 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
         dev_err(self->dev, "cannot start in fault state");
       }
     }
+  } else {
+    cnc_say_shut_down(self);
   }
   spin_unlock_bh(&self->status_lock);
   if (ret) {
@@ -999,6 +998,159 @@ int cnc_resume(struct cnc *self, uint32_t laser_delay_steps)
 }
 
 
+/* The driver's steps for the stop, the halt, the disable and the enable
+ * (cnc_cmd.h), each one call: tests/teardown_lint.pl holds them whole, and
+ * the commands reach them through cnc_cmd_ops only. */
+static void cnc_op_lock(void *ctx)
+{
+  struct cnc *self = ctx;
+  spin_lock_bh(&self->status_lock);
+}
+
+static void cnc_op_unlock(void *ctx)
+{
+  struct cnc *self = ctx;
+  spin_unlock_bh(&self->status_lock);
+}
+
+static void cnc_op_mutex_lock(void *ctx)
+{
+  struct cnc *self = ctx;
+  mutex_lock(&self->pulsebuf_lock);
+}
+
+static void cnc_op_mutex_unlock(void *ctx)
+{
+  struct cnc *self = ctx;
+  mutex_unlock(&self->pulsebuf_lock);
+}
+
+static void cnc_op_stop_request(void *ctx)
+{
+  struct cnc *self = ctx;
+  cnc_start_stop(&self->start);
+}
+
+static enum cnc_state cnc_op_state(void *ctx)
+{
+  struct cnc *self = ctx;
+  return self->status.state;
+}
+
+static void cnc_op_decel(void *ctx)
+{
+  struct cnc *self = ctx;
+  _cnc_decel_start(self);
+}
+
+/* An underrun acknowledged, or an enable committed. The feeder of an
+ * underrun is expected to have raised its alarm; position must be
+ * re-homed before it can be trusted again. */
+static void cnc_op_to_idle(void *ctx)
+{
+  struct cnc *self = ctx;
+  self->status.state = STATE_IDLE;
+  cnc_notify_state_changed(self);
+}
+
+static void cnc_op_driver_stop(void *ctx, enum cnc_state next)
+{
+  struct cnc *self = ctx;
+  _driver_stop(self, next);
+}
+
+static void cnc_op_shutdown_pins(void *ctx)
+{
+  struct cnc *self = ctx;
+  io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
+}
+
+static void cnc_op_rail_off(void *ctx)
+{
+  struct cnc *self = ctx;
+  stepper_supply_off(self);
+}
+
+static int cnc_op_power_on(void *ctx)
+{
+  struct cnc *self = ctx;
+  return stepper_power_on_unchecked(self);
+}
+
+static void cnc_op_power_off(void *ctx)
+{
+  struct cnc *self = ctx;
+  stepper_power_off(self);
+}
+
+static uint32_t cnc_op_live_faults(void *ctx)
+{
+  struct cnc *self = ctx;
+  return _cnc_live_faults(self);
+}
+
+static uint32_t cnc_op_triggered_fatal(void *ctx)
+{
+  struct cnc *self = ctx;
+  return self->status.triggered_faults & CNC_FATAL_FAULTS;
+}
+
+static uint32_t cnc_op_ignored(void *ctx)
+{
+  struct cnc *self = ctx;
+  return self->ignored_faults;
+}
+
+static int cnc_op_reboot_stopped(void *ctx)
+{
+  struct cnc *self = ctx;
+  return self->status.shut_down;
+}
+
+static void cnc_op_clear_faults(void *ctx)
+{
+  struct cnc *self = ctx;
+  self->status.triggered_faults = 0;
+}
+
+static void cnc_op_note(void *ctx, enum cnc_note what, int err)
+{
+  struct cnc *self = ctx;
+  if (what == CNC_NOTE_FAULT_LATCHED) {
+    dev_err(self->dev, "driver(s) in fault state; not powering on");
+  } else if (what == CNC_NOTE_LINE_ASSERTED) {
+    dev_err(self->dev, "fault line(s) still asserted; not recovering");
+  } else if (what == CNC_NOTE_SHUT_DOWN) {
+    cnc_say_shut_down(self);
+  } else {
+    dev_err(self->dev, "%s during power-on; disabling again",
+            err == -EPERM ? "fault" : "the 40V rail did not come on");
+  }
+}
+
+static const struct cnc_cmd_ops cnc_cmd_ops = {
+  .lock = cnc_op_lock,
+  .unlock = cnc_op_unlock,
+  .mutex_lock = cnc_op_mutex_lock,
+  .mutex_unlock = cnc_op_mutex_unlock,
+  .stop_request = cnc_op_stop_request,
+  .state = cnc_op_state,
+  .decel = cnc_op_decel,
+  .to_idle = cnc_op_to_idle,
+  .driver_stop = cnc_op_driver_stop,
+  .shutdown_pins = cnc_op_shutdown_pins,
+  .rail_off = cnc_op_rail_off,
+  .power_on = cnc_op_power_on,
+  .power_off = cnc_op_power_off,
+  .live_faults = cnc_op_live_faults,
+  .triggered_fatal = cnc_op_triggered_fatal,
+  .ignored = cnc_op_ignored,
+  .reboot_stopped = cnc_op_reboot_stopped,
+  .clear_faults = cnc_op_clear_faults,
+  .note = cnc_op_note,
+};
+
+
 /**
  * Idle: do nothing
  * Running: stop cut (controlled deceleration)
@@ -1006,233 +1158,96 @@ int cnc_resume(struct cnc *self, uint32_t laser_delay_steps)
  * Underrun: acknowledge; return to idle (feeder must re-home before trusting position)
  * Fault: do nothing (return error)
  * In every state: a run start in flight is refused at its commit.
+ * The sequence is cnc_cmd_stop's (cnc_cmd.h).
  */
 int cnc_stop(struct cnc *self)
 {
-  int ret = 0;
-  spin_lock_bh(&self->status_lock);
-  cnc_start_stop(&self->start);
-
-  switch (self->status.state) {
-    case STATE_IDLE:
-    case STATE_DISABLED:
-      break;
-
-    case STATE_UNDERRUN:
-      /* Acknowledge the underrun. The feeder is expected to have raised its
-       * alarm; position must be re-homed before it can be trusted again. */
-      self->status.state = STATE_IDLE;
-      cnc_notify_state_changed(self);
-      break;
-
-    case STATE_FAULT:
-    default:
-      ret = -EPERM;
-      break;
-
-    case STATE_RUNNING:
-      /* Start a controlled deceleration. */
-      _cnc_decel_start(self);
-      break;
-  }
-
-  spin_unlock_bh(&self->status_lock);
-  return ret;
+  return cnc_cmd_stop(&cnc_cmd_ops, self);
 }
 
 
 /**
  * Idle: do nothing
  * Running: stop cut instantly (no deceleration; may lose steps at speed)
+ * Underrun: acknowledge; return to idle, as a stop does
  * Disabled: do nothing (remain in disabled state)
  * Fault: do nothing (return error)
  * In every state: a run start in flight is refused at its commit.
+ * The sequence is cnc_cmd_halt's (cnc_cmd.h).
  */
 int cnc_halt(struct cnc *self)
 {
-  int ret = 0;
-  spin_lock_bh(&self->status_lock);
-  cnc_start_stop(&self->start);
-
-  switch (self->status.state) {
-    case STATE_IDLE:
-    case STATE_DISABLED:
-      break;
-
-    case STATE_FAULT:
-    default:
-      ret = -EPERM;
-      break;
-
-    case STATE_RUNNING:
-      /* Stop processing pulse data immediately. */
-      _driver_stop(self, STATE_IDLE);
-      break;
-  }
-
-  spin_unlock_bh(&self->status_lock);
-  return ret;
+  return cnc_cmd_halt(&cnc_cmd_ops, self);
 }
 
 
 /**
- * Idle: power off steppers
- * Running: stop everything and power off steppers
- * Underrun: stop everything and power off steppers
+ * Idle, running, underrun: stop everything at once and power off the
+ *   steppers (disabled)
+ * Fault: do nothing; the rail, the drivers and the latched faults stay as
+ *   the fault left them (an enable recovers it once its lines read clear)
  * Disabled: do nothing
- * Fault: do nothing
  * In every state: a run start in flight is refused at its commit.
+ *
+ * The stop to disabled is immediate, under status_lock. The 40 V rail's
+ * off waits for pulsebuf_lock and acts on the state read again inside it,
+ * so an enable or a run start that commits in between is disabled in turn,
+ * and a fault that lands in between keeps its rail (cnc_cmd_disable,
+ * cnc_cmd.h).
  */
 int cnc_disable(struct cnc *self)
 {
-  int ret = 0;
-  bool powered_down = false;
-  spin_lock_bh(&self->status_lock);
-  cnc_start_stop(&self->start);
-  switch (self->status.state) {
-    case STATE_IDLE:
-    case STATE_RUNNING:
-    case STATE_UNDERRUN:
-      _driver_stop(self, STATE_DISABLED);
-      powered_down = true;
-      break;
-    case STATE_DISABLED:
-    case STATE_FAULT:
-      break;
-    default:
-      ret = -EPERM;
-      break;
-  }
-  spin_unlock_bh(&self->status_lock);
-  if (powered_down) {
-    /* Regulator ops may sleep: outside the lock. The output lines are
-     * already in their shutdown state from _driver_stop. */
-    stepper_supply_off(self);
-  }
-  return ret;
+  return cnc_cmd_disable(&cnc_cmd_ops, self);
 }
 
 
 /**
  * Idle: do nothing
- * Running: error
+ * Running, underrun: error
  * Disabled: enable steppers
  * Fault: recover to idle, but only once every (non-ignored) fault line
  *        has physically cleared
+ *
+ * The power-on and the commit run under pulsebuf_lock, the lock a
+ * disable acts under, and the commit refuses a rail that did not come on:
+ * idle always has the 40 V rail on (cnc_cmd_enable, cnc_cmd.h).
  */
 int cnc_enable(struct cnc *self)
 {
-  int ret = 0;
-  bool need_power_on = false;
-  u32 live_faults;
-
-  spin_lock_bh(&self->status_lock);
-  /* Live fault-line snapshot (active low) for the recovery gate below,
-   * taken under the lock (the reads do not sleep): an edge between the
-   * snapshot and the clear would otherwise be consumed and lost. */
-  live_faults = _cnc_live_faults(self);
-  /* Nothing is powered on once the reboot stop has run (cnc_backtrack.h). */
-  ret = cnc_shutdown_errno(self->status.shut_down);
-  if (ret) {
-    /* refused */
-  } else switch (self->status.state) {
-    case STATE_DISABLED:
-      if (self->status.triggered_faults & fatal_fault_conditions) {
-        dev_err(self->dev, "driver(s) in fault state; not powering on");
-        ret = -EPERM;
-      } else {
-        need_power_on = true;
-      }
-      break;
-    case STATE_FAULT:
-      /* The documented fault -> idle recovery: an explicit enable is the
-       * operator's deliberate lever, so a single edge glitch does not
-       * brick motion until module reload - but a line that still reads
-       * asserted refuses, so a genuinely faulted driver is never
-       * cleared blind. */
-      if (live_faults & ~self->ignored_faults) {
-        dev_err(self->dev, "fault line(s) still asserted; not recovering");
-        ret = -EPERM;
-      } else {
-        self->status.triggered_faults = 0;
-        need_power_on = true;
-      }
-      break;
-    case STATE_IDLE:
-      break;
-    default:
-      ret = -EPERM;
-      break;
-  }
-  spin_unlock_bh(&self->status_lock);
-
-  if (!need_power_on) {
-    return ret;
-  }
-
-  /* Regulator ops may sleep: power on outside the lock, then re-check that
-   * no fault raced in before committing the state change. */
-  stepper_power_on_unchecked(self);
-  spin_lock_bh(&self->status_lock);
-  ret = cnc_enable_commit_errno(self->status.triggered_faults & fatal_fault_conditions,
-                                self->status.shut_down);
-  if (ret == -ESHUTDOWN) {
-    /* The reboot stop landed while this enable powered the steppers: the
-     * shutdown pin set back, which holds the drivers off; the rail as this
-     * enable left it. */
-    io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
-  } else if (!ret && (self->status.state == STATE_DISABLED ||
-                      self->status.state == STATE_FAULT)) {
-    self->status.state = STATE_IDLE;
-    cnc_notify_state_changed(self);
-  }
-  spin_unlock_bh(&self->status_lock);
-  if (ret == -EPERM) {
-    dev_err(self->dev, "fault during power-on; disabling again");
-    stepper_power_off(self);
-  }
-  return ret;
+  return cnc_cmd_enable(&cnc_cmd_ops, self);
 }
 
-
 /**
- * Idle: take step
+ * Idle, underrun: take step
  * Running: error
  * Disabled: take step (Z axis enable isn't controlled by kernel module)
  * Fault: error
+ *
+ * The state check and the pulse are one hold of status_lock (four GPIO
+ * writes and 2 us): a run commits under that lock, so the pulse's writes,
+ * which go through gpiolib's shadow of the whole data register, never
+ * land while the script runs.
  */
 int cnc_single_z_step(struct cnc *self, bool direction)
 {
-  int ret = 0;
-  int z_step_gpio, z_dir_gpio;
+  struct cnc_cmd_answer a;
+  int z_step_gpio = self->gpios[PIN_Z_STEP];
+  int z_dir_gpio = self->gpios[PIN_Z_DIR];
+
   spin_lock_bh(&self->status_lock);
-  switch (self->status.state) {
-    case STATE_RUNNING:
-    case STATE_FAULT:
-      ret = -EPERM;
-      break;
-    default:
-      ret = 0;
-      break;
+  a = cnc_cmd_answer(CNC_CMD_Z_STEP, self->status.state);
+  if (a.act == CNC_ACT_GO) {
+    /* Hardware-verified: Z_DIR driven HIGH moves the lens UP, away from the
+     * bed - the documented attr convention (1 = positive = away from the bed)
+     * is physically true with the raw drive. */
+    gpio_set_value(z_dir_gpio, direction);
+    gpio_set_value(z_step_gpio, 1);
+    udelay(2); /* DRV8818 wants a minimum 1us pulse duration */
+    gpio_set_value(z_step_gpio, 0);
+    gpio_set_value(z_dir_gpio, 0);
   }
   spin_unlock_bh(&self->status_lock);
-
-  if (ret) {
-    return ret;
-  }
-
-  z_step_gpio = self->gpios[PIN_Z_STEP];
-  z_dir_gpio = self->gpios[PIN_Z_DIR];
-
-  /* Hardware-verified: Z_DIR driven HIGH moves the lens UP, away from the
-   * bed - the documented attr convention (1 = positive = away from the bed)
-   * is physically true with the raw drive. */
-  gpio_set_value(z_dir_gpio, direction);
-  gpio_set_value(z_step_gpio, 1);
-  udelay(2); /* DRV8818 wants a minimum 1us pulse duration */
-  gpio_set_value(z_step_gpio, 0);
-  gpio_set_value(z_dir_gpio, 0);
-  return 0;
+  return a.ret;
 }
 
 
@@ -1260,13 +1275,7 @@ int cnc_clear_pulse_data(struct cnc *self, enum cnc_lseek_options opts)
    * fifo out from under a playing engine. */
   mutex_lock(&self->pulsebuf_lock);
   spin_lock_bh(&self->status_lock);
-  switch (self->status.state) {
-    case STATE_RUNNING:
-      ret = -EPERM;
-      break;
-    default:
-      break;
-  }
+  ret = cnc_cmd_answer(CNC_CMD_CLEAR, self->status.state).ret;
   spin_unlock_bh(&self->status_lock);
 
   /* don't touch the context if we're returning an error */
@@ -1587,15 +1596,24 @@ int cnc_set_microstep_mode(struct cnc *self, enum cnc_axis axis, enum cnc_micros
     case MODE_MICROSTEPS_32: mode_binary = 0b101; break;
     default:                 return -EINVAL;
   }
+  int ret;
   switch (axis) {
     case AXIS_X: pin_mode0 = PIN_X_MODE0; pin_mode1 = PIN_X_MODE1; pin_mode2 = PIN_X_MODE2; break;
     case AXIS_Y: pin_mode0 = PIN_Y_MODE0; pin_mode1 = PIN_Y_MODE1; pin_mode2 = PIN_Y_MODE2; break;
     default:     return -EINVAL;
   }
-  gpio_set_value(self->gpios[pin_mode0], mode_binary & 0b001);
-  gpio_set_value(self->gpios[pin_mode1], mode_binary & 0b010);
-  gpio_set_value(self->gpios[pin_mode2], mode_binary & 0b100);
-  return 0;
+  /* Never under a run or a run's start: the distance a step covers would
+   * change mid-program (cnc_motor_setting_errno). The check and the writes
+   * are one hold of the lock a run commits under. */
+  spin_lock_bh(&self->status_lock);
+  ret = cnc_motor_setting_errno(&self->start, self->status.state);
+  if (!ret) {
+    gpio_set_value(self->gpios[pin_mode0], mode_binary & 0b001);
+    gpio_set_value(self->gpios[pin_mode1], mode_binary & 0b010);
+    gpio_set_value(self->gpios[pin_mode2], mode_binary & 0b100);
+  }
+  spin_unlock_bh(&self->status_lock);
+  return ret;
 }
 
 
@@ -1624,20 +1642,29 @@ enum cnc_microstep_mode cnc_get_microstep_mode(struct cnc *self, enum cnc_axis a
 
 int cnc_set_decay_mode(struct cnc *self, enum cnc_axis axis, enum cnc_decay_mode mode)
 {
-  int pin;
+  int pin, ret;
   switch (axis) {
     case AXIS_X: pin = PIN_X_DECAY; break;
     case AXIS_Y: pin = PIN_Y_DECAY; break;
     default:     return -EINVAL;
   }
-  switch (mode) {
-    case MODE_DECAY_SLOW:  gpio_direction_output(self->gpios[pin], 0); break;
-    case MODE_DECAY_MIXED: gpio_direction_input(self->gpios[pin]); break;
-    case MODE_DECAY_FAST:  gpio_direction_output(self->gpios[pin], 1); break;
-    default:               return -EINVAL;
+  if (mode != MODE_DECAY_SLOW && mode != MODE_DECAY_MIXED && mode != MODE_DECAY_FAST) {
+    return -EINVAL;
   }
-  self->decay_mode[axis] = mode;
-  return 0;
+  /* Never under a run or a run's start (cnc_motor_setting_errno): the
+   * check and the write are one hold of the lock a run commits under. */
+  spin_lock_bh(&self->status_lock);
+  ret = cnc_motor_setting_errno(&self->start, self->status.state);
+  if (!ret) {
+    switch (mode) {
+      case MODE_DECAY_SLOW:  gpio_direction_output(self->gpios[pin], 0); break;
+      case MODE_DECAY_MIXED: gpio_direction_input(self->gpios[pin]); break;
+      default:               gpio_direction_output(self->gpios[pin], 1); break;
+    }
+    self->decay_mode[axis] = mode;
+  }
+  spin_unlock_bh(&self->status_lock);
+  return ret;
 }
 
 
@@ -1659,11 +1686,27 @@ int cnc_set_motor_lock(struct cnc *self, u32 motor_lock_bits)
 {
   /* Convert argument to a GPIO port bitmask. */
   u32 lock_val = 0;
+  int ret = cnc_motor_lock_errno(motor_lock_bits);
+  if (ret) {
+    return ret;
+  }
   if (motor_lock_bits & MOTOR_LOCK_X)  { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_X_STEP])); }
   if (motor_lock_bits & MOTOR_LOCK_Y1) { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Y1_STEP])); }
   if (motor_lock_bits & MOTOR_LOCK_Y2) { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Y2_STEP])); }
   if (motor_lock_bits & MOTOR_LOCK_Z)  { lock_val |= (1 << PIN_FROM_GPIO(self->gpios[PIN_Z_STEP])); }
-  return cnc_engine_note(self, sdma_set_reg(self->sdmac, &lock_val, ca), CNC_XFER_KEEPS_RING);
+  /* Never under a run or a run's start (cnc_motor_setting_errno). The
+   * write is a channel-0 transfer, which sleeps, so it is held under
+   * pulsebuf_lock, the lock a run start commits under: a start that took
+   * the claim after the check commits after the write. */
+  mutex_lock(&self->pulsebuf_lock);
+  spin_lock_bh(&self->status_lock);
+  ret = cnc_motor_setting_errno(&self->start, self->status.state);
+  spin_unlock_bh(&self->status_lock);
+  if (!ret) {
+    ret = cnc_engine_note(self, sdma_set_reg(self->sdmac, &lock_val, ca), CNC_XFER_KEEPS_RING);
+  }
+  mutex_unlock(&self->pulsebuf_lock);
+  return ret;
 }
 
 
@@ -1682,34 +1725,44 @@ u32 cnc_get_motor_lock(struct cnc *self)
 }
 
 
+/* One fault line's pending flag, tested and cleared. */
+static bool cnc_fault_pending_take(void *ctx, unsigned int bit)
+{
+  struct cnc *self = ctx;
+  /* test_and_clear_bit() is atomic */
+  return test_and_clear_bit(bit, &self->pending_faults);
+}
+
+
 static void fault_tasklet_fn(unsigned long data)
 {
   /* We don't need to protect the status field in this function */
   /* (see note in ramp_update_tasklet_fn()) */
   struct cnc *self = (struct cnc *)data;
-  bool need_to_halt = false;
+  /* Each pending fault condition is taken and latched (cnc_fault_take).
+   * Every defined fault is fatal: the driver stops immediately, and the
+   * stop comes before anything is logged (a console line costs
+   * milliseconds, and FIRE is parked by the stop). Logged once per fault
+   * here, on the tasklet, not per edge in the handler (a chattering line
+   * would flood the log from hardirq context). */
+  struct cnc_fault_taken t = cnc_fault_take(NUM_FAULT_CONDITIONS, cnc_fault_pending_take, self,
+                                            self->status.triggered_faults);
+  bool stopped = false;
   int bit;
 
-  /* Process each pending fault condition. Every defined fault is fatal:
-   * the driver stops immediately. Logged once per fault here, on the
-   * tasklet, not per edge in the handler (a chattering line would flood
-   * the log from hardirq context). */
-  for (bit = 0; bit < NUM_FAULT_CONDITIONS; bit++) {
-    /* test_and_clear_bit() is atomic */
-    if (test_and_clear_bit(bit, &self->pending_faults)) {
-      if (!(self->status.triggered_faults & (1 << bit))) {
-        dev_err(self->dev, "driver fault %d", bit);
-      }
-      self->status.triggered_faults |= (1 << bit);
-      if (FAULT_IS_FATAL(bit)) {
-        need_to_halt = true;
-      }
-    }
+  self->status.triggered_faults = t.triggered;
+  if (cnc_fault_halts(t.taken, CNC_FATAL_FAULTS, self->status.state)) {
+    _driver_stop(self, STATE_FAULT);
+    stopped = true;
   }
 
-  if (need_to_halt && self->status.state != STATE_FAULT) {
+  for (bit = 0; bit < NUM_FAULT_CONDITIONS; bit++) {
+    if (t.fresh & (1 << bit)) {
+      dev_err(self->dev, "driver fault %d", bit);
+    }
+  }
+  if (stopped) {
     dev_err(self->dev, "critical fault occurred: emergency stop");
-    _driver_stop(self, STATE_FAULT);
   }
 }
 
@@ -1724,26 +1777,22 @@ static inline void cnc_assert_fault(struct cnc *self, int fault_num)
 
 /**
  * Handles FAULT falling edges.
- * Lower 2 bits of dev_id encode the fault signal that was asserted.
+ * Lower 2 bits of dev_id encode the fault signal that was asserted
+ * (cnc_fault_dev_id, cnc_backtrack.h).
  */
 static irqreturn_t cnc_fault_irq_handler(int irq, void *dev_id)
 {
-  struct cnc *self = CNC_FROM_FAULT_DEV_ID(dev_id);
-  u32 fault_num = SIGNAL_FROM_FAULT_DEV_ID(dev_id);
-  int pin, gpio;
+  struct cnc *self = (struct cnc *)cnc_fault_dev_self((uintptr_t)dev_id);
+  u32 fault_num = cnc_fault_dev_line((uintptr_t)dev_id);
 
   if (fault_num >= NUM_STEPPER_FAULT_SIGNALS) {
     return IRQ_HANDLED;
   }
 
-  /* De-glitch: only fault if the line is actually low */
-  pin = stepper_fault_gpios[fault_num];
-  gpio = self->gpios[pin];
-  if (gpio_get_value(gpio) != 0) {
-    return IRQ_HANDLED;
-  }
-
-  if ((self->ignored_faults & (1 << fault_num)) == 0) {
+  /* De-glitch: only fault if the line is actually low, and only on a line
+   * that is not ignored (cnc_fault_edge_pends). */
+  if (cnc_fault_edge_pends(gpio_get_value(self->gpios[stepper_fault_gpios[fault_num]]),
+                           self->ignored_faults, fault_num)) {
     cnc_assert_fault(self, fault_num);
   }
   return IRQ_HANDLED;
@@ -1755,6 +1804,7 @@ static int cnc_register_fault_irqs(struct cnc *self)
   int i;
   int fault_irqs[NUM_STEPPER_FAULT_SIGNALS];
   int initial_fault_state = 0;
+  struct cnc_load load;
 
   /* Read the initial fault states and look up the irq numbers */
   for (i = 0; i < NUM_STEPPER_FAULT_SIGNALS; i++) {
@@ -1771,12 +1821,11 @@ static int cnc_register_fault_irqs(struct cnc *self)
   }
 
   /* Are we initially in a fault state? Judge on the MASKED value: an
-   * ignored fault line must not seed STATE_FAULT. */
+   * ignored fault line must not seed STATE_FAULT (cnc_load_faults). */
   spin_lock_bh(&self->status_lock);
-  self->status.triggered_faults = initial_fault_state & (~self->ignored_faults);
-  if (self->status.triggered_faults) {
-    self->status.state = STATE_FAULT;
-  }
+  load = cnc_load_faults(initial_fault_state, self->ignored_faults);
+  self->status.triggered_faults = load.triggered;
+  self->status.state = load.state;
   spin_unlock_bh(&self->status_lock);
 
   /* Register interrupt handlers */
@@ -1790,7 +1839,7 @@ static int cnc_register_fault_irqs(struct cnc *self)
       cnc_fault_irq_handler,
       IRQF_TRIGGER_FALLING,
       pin_configs[pin_id].name,
-      FAULT_DEV_ID_FROM_CNC_AND_SIGNAL(self, i));
+      (void *)cnc_fault_dev_id((uintptr_t)self, i));
     if (ret) {
       dev_err(self->dev, "devm_request_irq(%d) failed: %d", irq, ret);
       return ret;
@@ -1809,7 +1858,7 @@ static void cnc_free_fault_irqs(struct cnc *self)
   for (i = 0; i < NUM_STEPPER_FAULT_SIGNALS; i++) {
     if (self->fault_irqs[i] > 0) {
       devm_free_irq(self->dev, self->fault_irqs[i],
-                    FAULT_DEV_ID_FROM_CNC_AND_SIGNAL(self, i));
+                    (void *)cnc_fault_dev_id((uintptr_t)self, i));
       self->fault_irqs[i] = 0;
     }
   }
@@ -1860,13 +1909,20 @@ static int cnc_panic_handler(struct notifier_block *nb, unsigned long action, vo
  * BUG's own lines, then "Internal error": 3 to 5 lines, about 15 to 25 ms
  * at 115200) and before the rest, so the engine stops and the outputs
  * park there. With the panic turned off at run time (root's panic_on_oops
- * sysctl) the kernel goes on with the engine stopped, FIRE parked and the
- * latch reset asserted, in a run that still reads running and whose
- * charge-pump feed goes on; the next stop or halt puts the state right. */
+ * sysctl) the kernel goes on with the engine stopped, FIRE parked, the
+ * latch reset asserted and the stepper drivers in reset, in a state that
+ * reads as it did (a run still reads running, and its charge-pump feed
+ * goes on until a stop). The oops therefore marks the driver shut down, as
+ * the reboot stop does: no enable and no run start is taken after it, so
+ * the state a later stop or halt leaves is never run from with the drivers
+ * in reset, and the machine moves again only after a restart. The store
+ * takes no lock: the die chain runs with interrupts off, on one core. */
 static int cnc_die_handler(struct notifier_block *nb, unsigned long action, void *data)
 {
   if (action == DIE_OOPS) {
-    cnc_atomic_safe(container_of(nb, struct cnc, die_notifier));
+    struct cnc *self = container_of(nb, struct cnc, die_notifier);
+    cnc_atomic_safe(self);
+    self->status.shut_down = 1;
   }
   return NOTIFY_DONE;
 }
@@ -1949,11 +2005,9 @@ int cnc_probe(struct platform_device *pdev)
   hrtimer_init(&self->laser_sample_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
   self->laser_sample_timer.function = laser_sample_timer_cb;
 
-#if INITIAL_STATE_DISABLED
+  /* The driver loads disabled, its 40 V rail as the boot left it: the rail
+   * comes on at an enable (cnc_cmd_enable). */
   self->status.state = STATE_DISABLED;
-#else
-  self->status.state = STATE_IDLE;
-#endif
 
   /* The end-of-data mailbox: one coherent word the script writes and the
    * interrupt callback reads. Allocated before the dedicated pool is
@@ -1993,14 +2047,13 @@ int cnc_probe(struct platform_device *pdev)
   /* Both decay pins are requested as inputs, which is mixed decay. */
   self->decay_mode[AXIS_X] = MODE_DECAY_MIXED;
   self->decay_mode[AXIS_Y] = MODE_DECAY_MIXED;
-  /* The SDMA script writes a single GPIO data register whose address is
-   * derived from the Linux GPIO numbers, assuming the static alias layout
-   * (gpio N lives in bank N/32+1). Check that against the device tree so a
-   * numbering change shows up in the log instead of silently retargeting
-   * every step and laser write. */
-  io_verify_base_address(&pdev->dev, pdev->dev.of_node, pin_configs,
-    self->gpios, NUM_GPIO_PINS, cnc_sdma_pin_set,
-    io_base_address(self->gpios, NUM_GPIO_PINS, cnc_sdma_pin_set));
+  /* The SDMA script writes one GPIO data register, with a constant bit per
+   * line: the register is taken from the tree's controller, and a tree
+   * that puts a line in another bank or at another bit fails the probe. */
+  ret = cnc_sdma_bank(self, pdev->dev.of_node);
+  if (ret) {
+    goto failed_pwm_init;
+  }
 
   /* Set up PWM */
   ret = io_init_pwms(&pdev->dev, &laser_pwm_config, &self->laser_pwm, 1);
@@ -2027,6 +2080,12 @@ int cnc_probe(struct platform_device *pdev)
   of_node_put(epit_np);
   if (!self->epit) {
     ret = dev_err_probe(&pdev->dev, -ENODEV, "failed to get EPIT timer");
+    goto failed_epit_init;
+  }
+  /* The timer's SDMA event clocks the script: a timer node with no
+   * sdma-event property reads -1, which no event enable may be given. */
+  if (epit_sdma_event(self->epit) < 0) {
+    ret = dev_err_probe(&pdev->dev, -EINVAL, "the EPIT timer has no SDMA event");
     goto failed_epit_init;
   }
   ret = epit_init_freerunning(self->epit, NULL, NULL);
@@ -2169,11 +2228,6 @@ int cnc_probe(struct platform_device *pdev)
     goto failed_pulsedev_register;
   }
 
-#if !INITIAL_STATE_DISABLED
-  /* Enable the steppers. */
-  stepper_power_on(self);
-#endif
-
   /* Register the panic and oops handlers */
   self->panic_notifier.notifier_call = cnc_panic_handler;
   atomic_notifier_chain_register(&panic_notifier_list, &self->panic_notifier);
@@ -2258,6 +2312,12 @@ void cnc_remove(struct platform_device *pdev)
   state_node = self->state_attr_node;
   self->state_attr_node = NULL;
   sysfs_put(state_node);
+  /* The fault IRQs first, then their tasklet, as the probe's unwind does:
+   * they are devm-owned and would stay live until devres runs, after the
+   * GPIOs and the channel below are gone, and a fault edge in between
+   * would stop the engine through released hardware. */
+  cnc_free_fault_irqs(self);
+  tasklet_kill(&self->fault_tasklet);
   /* Stop the engine and its timers. */
   epit_stop(self->epit);
   sdma_set_channel_interrupt_callback(self->sdmac, NULL, NULL);
@@ -2276,7 +2336,6 @@ void cnc_remove(struct platform_device *pdev)
   of_reserved_mem_device_release(self->dev);
   dma_free_coherent(self->dev, sizeof(*self->sdma_mailbox), self->sdma_mailbox,
     self->sdma_mailbox_phys);
-  tasklet_kill(&self->fault_tasklet);
   /* Last: nothing above may touch the engine once its clocks are released. */
   sdma_put_channel(self->sdmac);
   dev_info(&pdev->dev, "%s: done", __func__);

@@ -159,8 +159,10 @@ int cnc_backtrack(struct cnc *self, uint32_t num_steps);
 int cnc_resume(struct cnc *self, uint32_t laser_delay_steps);
 
 /**
- * Transitions to the disabled state. Powers off the steppers. In every
- * state it moves the stop generation, so a run start in flight is refused.
+ * Transitions to the disabled state from idle, running and an underrun,
+ * and powers off the steppers; in disabled and in a fault it changes
+ * nothing. In every state it moves the stop generation, so a run start in
+ * flight is refused.
  *
  * @return always 0
  */
@@ -393,10 +395,11 @@ int cnc_buffer_run_gate(struct cnc *self);
 bool cnc_engine_unknown(struct cnc *self);
 
 /**
- * Returns the number of bytes available in the pulse data buffer.
- * May sleep; not safe to call from atomic context.
+ * The number of bytes a write may add to the pulse data buffer now, in
+ * *@space: 0, or the head sync's error and nothing in *@space. Takes
+ * pulsebuf_lock. May sleep; not safe to call from atomic context.
  */
-size_t cnc_buffer_get_free_space(struct cnc *self);
+int cnc_buffer_get_free_space(struct cnc *self, size_t *space);
 
 /**
  * Returns the total number of bytes enqueued in the pulse data buffer since
@@ -448,7 +451,7 @@ struct cnc_status {
   unsigned int running_backward:1; /* if 1, the current run consumes the ring backward */
   unsigned int streaming:1; /* if 1, a feeder declared live streaming: end-of-data is an underrun */
   unsigned int engine_unknown:1; /* if 1, a failed channel-0 transfer left the engine's state unknown (cnc_engine_note) */
-  unsigned int shut_down:1; /* if 1, the reboot stop has run: enables and runs are refused (cnc_shutdown_errno) */
+  unsigned int shut_down:1; /* if 1, the reboot stop has run, or the kernel went on after an oops: enables and runs are refused (cnc_shutdown_errno) */
   unsigned int reserved:8;
 } __attribute__((packed));
 
@@ -495,6 +498,8 @@ struct cnc {
   bool deadman_switch_active;
   /** SDMA script load address. (offset in bytes) */
   u32 sdma_script_origin;
+  /** The GPIO data register the script writes (cnc_sdma_bank, at probe). */
+  u32 sdma_gpio_bank;
   /** SDMA channel number. */
   u32 sdma_ch_num;
   /** Pointer to the SDMA engine. */

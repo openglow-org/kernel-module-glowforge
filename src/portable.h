@@ -34,6 +34,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #else
+#include <errno.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -69,6 +70,57 @@ static inline uint64_t div_u64_rem(uint64_t dividend, uint32_t divisor, uint32_t
 static inline int64_t div_s64(int64_t dividend, int32_t divisor)
 {
   return dividend / divisor;
+}
+
+/* The kernel's kstrtouint for base 10, as lib/kstrtox.c defines it: an
+ * optional '+', decimal digits, one optional trailing newline and nothing
+ * else (-EINVAL otherwise, an empty string included), and -ERANGE for a
+ * value that does not fit 32 bits. */
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+  unsigned long long v = 0;
+  int digits = 0;
+
+  if (base != 10) {
+    return -EINVAL;
+  }
+  if (*s == '+') {
+    s++;
+  }
+  for (; *s >= '0' && *s <= '9'; s++, digits++) {
+    v = v * 10u + (unsigned)(*s - '0');
+    if (v > 0xffffffffULL) {
+      v = 0x100000000ULL;
+    }
+  }
+  if (*s == '\n') {
+    s++;
+  }
+  if (!digits || *s) {
+    return -EINVAL;
+  }
+  if (v > 0xffffffffULL) {
+    return -ERANGE;
+  }
+  *res = (unsigned int)v;
+  return 0;
+}
+
+/* The kernel's kstrtou16 for base 10: kstrtouint's text, and -ERANGE for
+ * a value that does not fit 16 bits. */
+static inline int kstrtou16(const char *s, unsigned int base, uint16_t *res)
+{
+  unsigned int v;
+  int ret = kstrtouint(s, base, &v);
+
+  if (ret) {
+    return ret;
+  }
+  if (v > 0xffffu) {
+    return -ERANGE;
+  }
+  *res = (uint16_t)v;
+  return 0;
 }
 #endif
 

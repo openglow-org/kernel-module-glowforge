@@ -44,6 +44,7 @@
  * (at your option) any later version.
  */
 #include "cnc_backtrack.h"
+#include "cnc_sdma_pins.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -88,7 +89,9 @@ static int failures = 0;
 #define W_DIR        30              /* scratch6 */
 #define W_WAYPOINT   31              /* scratch7 */
 
-#define LASER_BITS   ((1u << 30) | (1u << 31))
+/* The script's bits are the module's table (cnc_sdma_pins.h), which the
+ * probe checks the device tree against: every check below reads them. */
+#define LASER_BITS   ((1u << CNC_SDMA_BIT_LASER_ON) | (1u << CNC_SDMA_BIT_LASER_ON_HEAD))
 
 /* The pulse byte: bit 7 a power level, else bit 4 FIRE, bit 0 X step, bit 1
  * X direction (set: the counter counts down). */
@@ -637,8 +640,61 @@ static void test_a_backward_run_over_power_bytes_stops_inside_its_history(void)
   }
 }
 
+/*
+ * The bits the script writes are the module's table, the one the probe
+ * checks the device tree against: two forward bytes with every step and
+ * FIRE, the first with every direction bit set and the second with none.
+ * Over each byte's GPIO words, the table's bits read exactly as the byte
+ * asks: each step bit pulsed, FIRE and LASER_ON_HEAD lit, X_DIR inverted,
+ * Y2_DIR as asked and Y1_DIR its inverse, Z_DIR as asked.
+ */
+static void test_the_script_writes_the_tables_bits(void)
+{
+  struct core *c = &core;
+  const uint8_t prog[] = { POWER(0), 0x7fu, 0x35u };
+  const uint32_t steps = (1u << CNC_SDMA_BIT_X_STEP) | (1u << CNC_SDMA_BIT_Y1_STEP) |
+                         (1u << CNC_SDMA_BIT_Y2_STEP) | (1u << CNC_SDMA_BIT_Z_STEP) | LASER_BITS;
+  const uint32_t dirs = (1u << CNC_SDMA_BIT_X_DIR) | (1u << CNC_SDMA_BIT_Y1_DIR) |
+                        (1u << CNC_SDMA_BIT_Y2_DIR) | (1u << CNC_SDMA_BIT_Z_DIR);
+  const uint32_t all = steps | dirs;
+  /* 0x7f: X_DIR, Y_DIR and Z_DIR asked; 0x35: none of them. */
+  const uint32_t want[2] = {
+    steps | (1u << CNC_SDMA_BIT_Y2_DIR) | (1u << CNC_SDMA_BIT_Z_DIR),
+    steps | (1u << CNC_SDMA_BIT_X_DIR) | (1u << CNC_SDMA_BIT_Y1_DIR),
+  };
+  uint32_t in = 0;
+  unsigned int b;
+
+  probe(c);
+  enqueue(c, &in, prog, sizeof(prog));
+  start_run(c, in, false, 0, false);
+  ticks(c, 1);                                       /* the power byte, then the first */
+  for (b = 0; b < 2; b++) {
+    unsigned from = c->n_writes;
+    uint32_t seen = 0, steady = all;
+    if (b == 1) {
+      ticks(c, 1);
+    }
+    if (b == 0) {
+      from = 0;
+    }
+    for (unsigned i = from; i < c->n_writes; i++) {
+      seen |= c->writes[i].word & all;
+      steady &= c->writes[i].word;
+    }
+    if (seen != want[b] || (steady & dirs) != (want[b] & dirs)) {
+      fprintf(stderr, "FAIL byte %u: bits 0x%08x (steady 0x%08x), want 0x%08x\n",
+              b, seen, steady & dirs, want[b]);
+      failures++;
+    }
+    CHECK(c->n_writes > from);
+  }
+  CHECK(!c->fault);
+}
+
 int main(void)
 {
+  test_the_script_writes_the_tables_bits();
   test_every_word_carries_its_own_bytes_laser_state();
   test_a_runs_first_power_byte_is_applied_after_a_stop();
   test_a_backward_run_retraces_the_bytes_played_across_the_ring_start();

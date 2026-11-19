@@ -49,8 +49,10 @@
  * The arithmetic is kept free of kernel dependencies so the host test can
  * pin it. The run-start gate's answer from what the ring reports, when a
  * failed channel-0 transfer leaves the engine's state unknown and halts it,
- * the run start's claim and its commit, the enable's commit, and the
- * reboot stop's rules live here for the same reason.
+ * the run start's claim and its commit, the enable's commit, the reboot
+ * stop's rules, what each command does in each state, the motor lock's
+ * values, what a fresh open resets and the backward write's refusal live
+ * here for the same reason.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -212,13 +214,15 @@ static inline void cnc_start_stop(struct cnc_start *s)
 
 /**
  * The claim, in the driver's @state: -EPERM while another start holds it,
- * or in any state but idle or disabled, and nothing changes; else the
- * claim is taken and *@gen holds the stop generation it was taken at.
+ * or in any state but idle, and nothing changes; else the claim is taken
+ * and *@gen holds the stop generation it was taken at. A run, a resume and
+ * a backward run start from idle only: the 40 V rail comes on at an enable
+ * and nowhere else, and a run from disabled would power it.
  */
 static inline int cnc_start_claim(struct cnc_start *s, enum cnc_state state,
                                   unsigned int *gen)
 {
-  if (s->claimed || (state != STATE_IDLE && state != STATE_DISABLED)) {
+  if (s->claimed || state != STATE_IDLE) {
     return -EPERM;
   }
   s->claimed = true;
@@ -266,8 +270,8 @@ static inline bool cnc_start_faulted(uint32_t triggered, uint32_t pending,
  * engine's state is unknown (cnc_engine_after), which another caller's
  * failed transfer can make it in that window; @shut_down, the reboot stop
  * has run (cnc_shutdown_errno). -ESHUTDOWN once the reboot stop has run;
- * -EPERM for a fault, a stop that landed or a state that is neither idle
- * nor disabled; -EIO for an unknown engine; 0 to commit the run.
+ * -EPERM for a fault, a stop that landed or a state that is not idle;
+ * -EIO for an unknown engine; 0 to commit the run.
  */
 static inline int cnc_run_commit_errno(bool faulted, bool stopped,
                                        enum cnc_state state, bool unknown,
@@ -279,7 +283,7 @@ static inline int cnc_run_commit_errno(bool faulted, bool stopped,
   if (faulted) {
     return -EPERM;
   }
-  if (stopped || (state != STATE_IDLE && state != STATE_DISABLED)) {
+  if (stopped || state != STATE_IDLE) {
     return -EPERM;
   }
   if (unknown) {
@@ -296,7 +300,10 @@ static inline int cnc_run_commit_errno(bool faulted, bool stopped,
  * cnc_enable_commit_errno and cnc_run_commit_errno), and every stop takes
  * the shutdown pin set (cnc_stop_takes_shutdown_pins). The stop leaves the
  * state disabled, a fault kept as a fault so that it reads as one to the
- * end (cnc_reboot_stop_state).
+ * end (cnc_reboot_stop_state). An oops the kernel goes on from sets the
+ * same mark, after the shutdown pin set and with the state left as it
+ * reads: whatever a later stop or halt leaves, idle included, no run
+ * starts from it.
  */
 static inline int cnc_shutdown_errno(bool shut_down)
 {
@@ -321,17 +328,365 @@ static inline bool cnc_stop_takes_shutdown_pins(enum cnc_state next_state, bool 
 
 /**
  * The enable's commit, taken under status_lock once the steppers are
- * powered: @faulted, a fatal fault is triggered; @shut_down, the reboot
- * stop has run. -ESHUTDOWN once it has (the caller puts the shutdown pin
- * set back, which holds the drivers off, and leaves the 40 V rail as this
- * enable left it), -EPERM for a fault, 0 to commit.
+ * powered: @faulted, a fatal fault is triggered; @rail_err, the power-on's
+ * answer (0 once the 40 V rail reads on, else the regulator's error);
+ * @shut_down, the reboot stop has run. -ESHUTDOWN once it has (the caller
+ * puts the shutdown pin set back, which holds the drivers off, and leaves
+ * the 40 V rail as this enable left it), -EPERM for a fault, the rail's
+ * error when the rail did not come on (the caller powers the steppers off
+ * again: idle always has the rail on, since no run powers it), 0 to commit.
  */
-static inline int cnc_enable_commit_errno(bool faulted, bool shut_down)
+static inline int cnc_enable_commit_errno(bool faulted, int rail_err, bool shut_down)
 {
   if (shut_down) {
     return -ESHUTDOWN;
   }
-  return faulted ? -EPERM : 0;
+  if (faulted) {
+    return -EPERM;
+  }
+  return rail_err < 0 ? rail_err : 0;
+}
+
+/**
+ * What a command does in each state. The commands: stop, halt, disable,
+ * enable, a single Z step and a data clear. The answer is the command's
+ * errno and its act; the stop, halt, disable and enable do the act as
+ * cnc_cmd.h's sequences, the Z step and the clear under status_lock. Every
+ * stop, halt and disable is a stop request whatever its answer
+ * (cnc_start_stop).
+ *
+ * - stop: running decelerates (a controlled stop); an underrun is
+ *   acknowledged to idle; idle and disabled are left as they are; a fault
+ *   is refused.
+ * - halt: running stops at once, to idle; an underrun is acknowledged to
+ *   idle, as a stop acknowledges it; idle and disabled are left; a fault is
+ *   refused.
+ * - disable: idle, running and an underrun stop at once to disabled, with
+ *   the shutdown pin set, and the rail goes off; disabled and a fault are
+ *   left as they are: a fault keeps its rail, its drivers and its latched
+ *   faults, so no disable cycles the rail over a fault or resets a driver
+ *   that latched one (an enable recovers the fault once its lines read
+ *   clear). The disable answers its second part, under pulsebuf_lock, from
+ *   this table too, on the state it reads there.
+ * - enable: disabled powers on; a fault recovers once its lines read clear
+ *   (cnc_enable_gate); idle is left; running and an underrun are refused.
+ * - a Z step: taken in idle, disabled and an underrun; refused running or
+ *   in a fault.
+ * - a data clear: refused running, taken in every other state.
+ *
+ * Any state outside the driver's set is refused, -EPERM.
+ */
+enum cnc_cmd {
+  CNC_CMD_STOP,
+  CNC_CMD_HALT,
+  CNC_CMD_DISABLE,
+  CNC_CMD_ENABLE,
+  CNC_CMD_Z_STEP,
+  CNC_CMD_CLEAR,
+  NUM_CNC_CMDS
+};
+
+enum cnc_act {
+  CNC_ACT_NONE,          /* nothing to do */
+  CNC_ACT_DECEL,         /* start the controlled deceleration */
+  CNC_ACT_ACK,           /* an underrun acknowledged: the state to idle */
+  CNC_ACT_STOP_IDLE,     /* the driver stopped at once, to idle */
+  CNC_ACT_STOP_DISABLED, /* the driver stopped at once, to disabled; the rail off */
+  CNC_ACT_POWER_ON,      /* the steppers powered from disabled */
+  CNC_ACT_RECOVER,       /* a fault recovered to idle once its lines read clear */
+  CNC_ACT_GO             /* the command's own work: the Z step, the clear */
+};
+
+struct cnc_cmd_answer {
+  int ret;
+  enum cnc_act act;
+};
+
+static inline struct cnc_cmd_answer cnc_cmd_answer(enum cnc_cmd cmd, enum cnc_state state)
+{
+  struct cnc_cmd_answer a = { -EPERM, CNC_ACT_NONE };
+  bool known = (state == STATE_IDLE || state == STATE_RUNNING || state == STATE_DISABLED ||
+                state == STATE_FAULT || state == STATE_UNDERRUN);
+
+  if (!known) {
+    return a;
+  }
+  switch (cmd) {
+    case CNC_CMD_STOP:
+    case CNC_CMD_HALT:
+      if (state == STATE_FAULT) {
+        return a;
+      }
+      a.ret = 0;
+      if (state == STATE_RUNNING) {
+        a.act = (cmd == CNC_CMD_STOP) ? CNC_ACT_DECEL : CNC_ACT_STOP_IDLE;
+      } else if (state == STATE_UNDERRUN) {
+        a.act = CNC_ACT_ACK;
+      }
+      return a;
+    case CNC_CMD_DISABLE:
+      a.ret = 0;
+      if (state != STATE_DISABLED && state != STATE_FAULT) {
+        a.act = CNC_ACT_STOP_DISABLED;
+      }
+      return a;
+    case CNC_CMD_ENABLE:
+      if (state == STATE_RUNNING || state == STATE_UNDERRUN) {
+        return a;
+      }
+      a.ret = 0;
+      a.act = (state == STATE_DISABLED) ? CNC_ACT_POWER_ON
+            : (state == STATE_FAULT) ? CNC_ACT_RECOVER : CNC_ACT_NONE;
+      return a;
+    case CNC_CMD_Z_STEP:
+      if (state == STATE_RUNNING || state == STATE_FAULT) {
+        return a;
+      }
+      a.ret = 0;
+      a.act = CNC_ACT_GO;
+      return a;
+    case CNC_CMD_CLEAR:
+      if (state == STATE_RUNNING) {
+        return a;
+      }
+      a.ret = 0;
+      a.act = CNC_ACT_GO;
+      return a;
+    default:
+      return a;
+  }
+}
+
+/**
+ * Whether an enable's act may go ahead, each fault argument a bit per
+ * fault line: from disabled, refused (-EPERM) while a fatal fault is
+ * latched (@triggered_fatal); a fault's recovery refused (-EPERM) while a
+ * line still reads asserted and is not ignored (@live_unignored), so a
+ * driver that still faults is never cleared blind. 0 otherwise.
+ */
+static inline int cnc_enable_gate(enum cnc_act act, uint32_t triggered_fatal,
+                                  uint32_t live_unignored)
+{
+  if (act == CNC_ACT_POWER_ON && triggered_fatal) {
+    return -EPERM;
+  }
+  if (act == CNC_ACT_RECOVER && live_unignored) {
+    return -EPERM;
+  }
+  return 0;
+}
+
+/**
+ * A disable takes the 40 V rail off after its act, outside status_lock
+ * (the regulator may sleep) and under pulsebuf_lock, the lock a run start
+ * holds from its context writes through its commit and an enable holds
+ * through its power-on and commit: whether the rail goes off, from the
+ * state read under status_lock inside that lock once the disable has acted
+ * on it (@state, cnc_disable_rail in cnc_cmd.h). It goes off while the
+ * driver reads disabled, never under a run and never in a fault: a fault
+ * that lands between the disable's two parts keeps the rail on, as a
+ * disable in a fault does.
+ */
+static inline bool cnc_disable_rail_off(enum cnc_state state)
+{
+  return state == STATE_DISABLED;
+}
+
+/**
+ * A change to a motor setting (the microstep mode, the decay mode, the
+ * motor lock) in the driver's @state: -EBUSY while running or while a run
+ * start holds the claim (@s): the distance a step covers, or which motors
+ * step, never changes under a run or a run's start.
+ */
+static inline int cnc_motor_setting_errno(const struct cnc_start *s, enum cnc_state state)
+{
+  return (state == STATE_RUNNING || s->claimed) ? -EBUSY : 0;
+}
+
+/** The motor lock's bits a write may carry. */
+#define CNC_MOTOR_LOCK_ALL (MOTOR_LOCK_X | MOTOR_LOCK_Y1 | MOTOR_LOCK_Y2 | MOTOR_LOCK_Z)
+
+/**
+ * A motor lock value: 0 to 15, one bit per motor (MOTOR_LOCK_*), with the
+ * two Y motors locked together or not at all, since one Y motor stepping
+ * without the other racks the gantry. -EINVAL otherwise.
+ */
+static inline int cnc_motor_lock_errno(unsigned long value)
+{
+  if (value & ~(unsigned long)CNC_MOTOR_LOCK_ALL) {
+    return -EINVAL;
+  }
+  if (!(value & MOTOR_LOCK_Y1) != !(value & MOTOR_LOCK_Y2)) {
+    return -EINVAL;
+  }
+  return 0;
+}
+
+/**
+ * Whether a fresh open of the pulse device puts the streaming flag the
+ * last holder left back to off, in the driver's @state with a run start
+ * holding the claim or not (@claimed): yes unless a run is in flight,
+ * which keeps the flag it started with to its end. The ignored stepper
+ * faults are put back to none at every open (the caller), the direction
+ * that sees a fault; the motor lock carries over.
+ */
+static inline bool cnc_open_resets_run_settings(enum cnc_state state, bool claimed)
+{
+  return state != STATE_RUNNING && !claimed;
+}
+
+/**
+ * A write to the ring while running backward is refused (-EBUSY): the
+ * tail's publish rewrites the register a backward run holds its dead stop
+ * in, and the engine could then replay up to a whole ring of stale data
+ * backward. Any other write is taken (0).
+ */
+static inline int cnc_write_admit_errno(enum cnc_state state, bool running_backward)
+{
+  return (state == STATE_RUNNING && running_backward) ? -EBUSY : 0;
+}
+
+/**
+ * Whether a write of @count bytes leaves the writer's gap (@gap bytes of
+ * played history the writer must not overwrite) free behind it, with
+ * @avail bytes free in the ring: -ENOMEM if not, 0 to take it. The gap is
+ * the history a pause backs into.
+ */
+static inline int cnc_write_room_errno(uint32_t avail, uint64_t count, uint32_t gap)
+{
+  return ((uint64_t)avail < count + gap) ? -ENOMEM : 0;
+}
+
+/**
+ * The resume attribute's value, @raw as written: signed, or the unsigned
+ * form of a negative (from -2^31 to 2^32 - 1). The waypoint counter is a
+ * 28-bit field, so a magnitude of 2^28 or more would truncate (268435457
+ * would end a resume's laser-off lead after one byte). -EINVAL for a value
+ * outside the range or a magnitude that does not fit; else 0, *@value the
+ * signed count (negative: a backward run of that many bytes; otherwise a
+ * resume whose laser-off lead is that many bytes).
+ */
+static inline int cnc_resume_value(long long raw, int32_t *value)
+{
+  int32_t v;
+  int64_t magnitude;
+
+  if (raw < -2147483648LL || raw > 4294967295LL) {
+    return -EINVAL;
+  }
+  v = (int32_t)(uint32_t)(raw & 0xffffffffLL);
+  magnitude = (v < 0) ? -(int64_t)v : v;
+  if (magnitude >= (1 << 28)) {
+    return -EINVAL;
+  }
+  *value = v;
+  return 0;
+}
+
+/**
+ * The stepper faults that stop the driver at once into the fault state, a
+ * bit per fault line (enum fault_condition): every one. (A non-fatal class
+ * would take a controlled deceleration into idle instead; none is defined.)
+ */
+#define CNC_FATAL_FAULTS ((1u << FAULT_X) | (1u << FAULT_Y1) | (1u << FAULT_Y2))
+
+/**
+ * Whether the fault interrupt takes an edge on fault line @line (its bit):
+ * the line reads asserted (@level 0: the lines are active low, and one that
+ * reads high again was a glitch) and is not ignored (@ignored, a bit per
+ * line).
+ */
+static inline bool cnc_fault_edge_pends(int level, uint32_t ignored, unsigned int line)
+{
+  return level == 0 && (ignored & (1u << line)) == 0u;
+}
+
+/**
+ * A fault interrupt's cookie: the driver data's address (@self, aligned to
+ * four bytes or more) with the fault line in its two low bits, so one
+ * handler serves every line. cnc_fault_dev_line and cnc_fault_dev_self take
+ * it apart again.
+ */
+static inline uintptr_t cnc_fault_dev_id(uintptr_t self, unsigned int line)
+{
+  return self | (uintptr_t)(line & 3u);
+}
+
+/** The fault line a cookie carries. */
+static inline unsigned int cnc_fault_dev_line(uintptr_t dev_id)
+{
+  return (unsigned int)(dev_id & 3u);
+}
+
+/** The driver data's address a cookie carries. */
+static inline uintptr_t cnc_fault_dev_self(uintptr_t dev_id)
+{
+  return dev_id & ~(uintptr_t)3u;
+}
+
+/** What the fault tasklet took: the faults taken, those of them not latched
+ *  before (each is logged once), and the latched faults with them. */
+struct cnc_fault_taken {
+  uint32_t taken;
+  uint32_t fresh;
+  uint32_t triggered;
+};
+
+/**
+ * The fault tasklet's taking, over the first @nbits fault lines: @take
+ * (@ctx, bit) tests and clears a line's pending flag, atomically against
+ * the interrupt that sets it. Every pending fault is latched beside those
+ * latched already (@triggered) and counted as taken.
+ */
+static inline struct cnc_fault_taken cnc_fault_take(unsigned int nbits,
+                                                    bool (*take)(void *ctx, unsigned int bit),
+                                                    void *ctx, uint32_t triggered)
+{
+  struct cnc_fault_taken t = { 0u, 0u, triggered };
+  unsigned int bit;
+
+  for (bit = 0; bit < nbits; bit++) {
+    if (take(ctx, bit)) {
+      if (!(t.triggered & (1u << bit))) {
+        t.fresh |= (1u << bit);
+      }
+      t.triggered |= (1u << bit);
+      t.taken |= (1u << bit);
+    }
+  }
+  return t;
+}
+
+/**
+ * Whether the stepper faults the fault tasklet just took (@taken, a bit
+ * per fault line) stop the driver into the fault state: one of them is
+ * fatal (@fatal) and the driver is not in the fault state already.
+ */
+static inline bool cnc_fault_halts(uint32_t taken, uint32_t fatal, enum cnc_state state)
+{
+  return (taken & fatal) != 0u && state != STATE_FAULT;
+}
+
+/** The driver as its fault lines leave it at the load: the faults latched,
+ *  and the state. */
+struct cnc_load {
+  uint32_t triggered;
+  enum cnc_state state;
+};
+
+/**
+ * The driver loads disabled. A fault line that reads asserted at the load
+ * (@live, a bit per line) and is not ignored (@ignored) is latched, and the
+ * driver is then in the fault state: an ignored line seeds no fault.
+ */
+static inline struct cnc_load cnc_load_faults(uint32_t live, uint32_t ignored)
+{
+  struct cnc_load l = { live & ~ignored, STATE_DISABLED };
+
+  if (l.triggered) {
+    l.state = STATE_FAULT;
+  }
+  return l;
 }
 
 /**

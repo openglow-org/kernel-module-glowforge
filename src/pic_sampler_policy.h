@@ -38,6 +38,12 @@
 #ifndef KERNEL_SRC_PIC_SAMPLER_POLICY_H_
 #define KERNEL_SRC_PIC_SAMPLER_POLICY_H_
 
+#include "portable.h"
+
+#ifdef __KERNEL__
+#include <linux/kstrtox.h>
+#endif
+
 #define PIC_SAMPLER_NS_PER_S 1000000000LL
 
 /** The most reads a second the sampler makes. */
@@ -61,6 +67,39 @@ static inline unsigned int pic_sampler_rate_take(unsigned int *hz)
 {
   *hz = pic_sampler_rate(*hz);
   return *hz;
+}
+
+/** The longest the CPU is kept busy before a PIC transaction, in
+ *  microseconds: four times the default settle (500), and short against
+ *  the bus lock every PIC reader waits on while it runs. */
+#define PIC_SETTLE_MAX_US 2000u
+
+/** The settle the parameter *@us asks for, held to PIC_SETTLE_MAX_US (0,
+ *  off, stays 0) and stored back, so the parameter reads back as the
+ *  settle in use. Returns it. */
+static inline unsigned int pic_settle_take(unsigned int *us)
+{
+  if (*us > PIC_SETTLE_MAX_US) {
+    *us = PIC_SETTLE_MAX_US;
+  }
+  return *us;
+}
+
+/** A run-time write of the settle's module parameter, @val as written: a
+ *  decimal count read whole (kstrtouint, one optional trailing newline),
+ *  held to PIC_SETTLE_MAX_US (pic_settle_take) into *@us. The parser's
+ *  error for any other text, *@us left alone. */
+static inline int pic_settle_parse(const char *val, unsigned int *us)
+{
+  unsigned int v;
+  int ret = kstrtouint(val, 10, &v);
+
+  if (ret) {
+    return ret;
+  }
+  pic_settle_take(&v);
+  *us = v;
+  return 0;
 }
 
 /** The period at @hz reads a second, nanoseconds (@hz at least 1). A

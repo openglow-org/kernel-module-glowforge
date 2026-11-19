@@ -70,6 +70,14 @@ const struct pin_config pin_configs[NUM_GPIO_PINS] = {
 };
 
 
+/* The stepper drivers' fault lines, by fault line (enum fault_condition). */
+const pin_id stepper_fault_gpios[NUM_STEPPER_FAULT_SIGNALS] = {
+  [FAULT_X]  = PIN_X_FAULT,
+  [FAULT_Y1] = PIN_Y1_FAULT,
+  [FAULT_Y2] = PIN_Y2_FAULT
+};
+
+
 /* Every pin the SDMA script drives, including the informative head-side
  * laser signal - the set feeds the bank-address verification, so an
  * omission would leave that pin's bank unchecked. */
@@ -84,6 +92,19 @@ const pin_set cnc_sdma_pin_set =
   (1ULL << PIN_Z_DIR)   |
   (1ULL << PIN_LASER_ON) |
   (1ULL << PIN_LASER_ON_HEAD);
+
+const struct cnc_sdma_pin cnc_sdma_pins[CNC_SDMA_NUM_PINS] = {
+  {PIN_X_STEP,        CNC_SDMA_BIT_X_STEP},
+  {PIN_X_DIR,         CNC_SDMA_BIT_X_DIR},
+  {PIN_Y1_STEP,       CNC_SDMA_BIT_Y1_STEP},
+  {PIN_Y1_DIR,        CNC_SDMA_BIT_Y1_DIR},
+  {PIN_Y2_STEP,       CNC_SDMA_BIT_Y2_STEP},
+  {PIN_Y2_DIR,        CNC_SDMA_BIT_Y2_DIR},
+  {PIN_Z_STEP,        CNC_SDMA_BIT_Z_STEP},
+  {PIN_Z_DIR,         CNC_SDMA_BIT_Z_DIR},
+  {PIN_LASER_ON,      CNC_SDMA_BIT_LASER_ON},
+  {PIN_LASER_ON_HEAD, CNC_SDMA_BIT_LASER_ON_HEAD},
+};
 
 
 /** Pin changes to apply after initialization, or when reenabling the driver. */

@@ -38,7 +38,10 @@
  * The one trip point is the pulse device release. The panic path must
  * not call it: nothing that sleeps can run at panic time, so panic
  * safing is limited to the atomic motion stop (see cnc_panic_handler)
- * with the hardware watchdog behind it.
+ * with the hardware watchdog behind it. Its handlers make their hardware
+ * safe with no line at the console's level unless a write fails, and these
+ * three names are the blocking chain's own calls (tests/teardown_lint.pl
+ * holds both).
  */
 extern struct blocking_notifier_head dms_notifier_list;
 

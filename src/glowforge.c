@@ -55,7 +55,10 @@ int pic_enabled = 1;
 int thermal_enabled = 1;
 int head_enabled = 1;
 /** How long the CPU stays busy before every sensor-PIC transaction, in
- *  microseconds (pic.c); 0 turns it off. Writable at runtime. */
+ *  microseconds (pic.c); 0 turns it off, more than PIC_SETTLE_MAX_US is
+ *  taken as that. Root may write it at run time: a write is held to the
+ *  bound as it lands (pic_settle_set), and the PIC driver's probe holds
+ *  the value it finds the same way, so it always reads back as held. */
 unsigned int pic_settle_us = 500;
 /** Reads a second the PIC sampler makes of every register (pic_sampler.c);
  *  0 turns it off, more than 200 is taken as 200 (pic_sampler_rate). Fixed
@@ -71,8 +74,28 @@ module_param(cnc_enabled, int, 0);
 module_param(pic_enabled, int, 0);
 module_param(thermal_enabled, int, 0);
 module_param(head_enabled, int, 0);
-module_param(pic_settle_us, uint, 0644);
-MODULE_PARM_DESC(pic_settle_us, "CPU kept busy before every sensor-PIC transaction, microseconds (0 = none)");
+/* A write of pic_settle_us, at load or at run time: read whole and held to
+ * PIC_SETTLE_MAX_US (pic_settle_parse), then stored for the next PIC
+ * transaction, which reads it once (pic.c). Anything but a decimal count
+ * is refused and changes nothing. */
+static int pic_settle_set(const char *val, const struct kernel_param *kp)
+{
+  unsigned int us;
+  int ret = pic_settle_parse(val, &us);
+  if (ret) {
+    return ret;
+  }
+  WRITE_ONCE(pic_settle_us, us);
+  return 0;
+}
+
+static const struct kernel_param_ops pic_settle_ops = {
+  .set = pic_settle_set,
+  .get = param_get_uint,
+};
+
+module_param_cb(pic_settle_us, &pic_settle_ops, &pic_settle_us, 0644);
+MODULE_PARM_DESC(pic_settle_us, "CPU kept busy before every sensor-PIC transaction, microseconds (0 = none, at most 2000; more is held to 2000)");
 module_param(pic_sampler_hz, uint, 0444);
 MODULE_PARM_DESC(pic_sampler_hz, "PIC sampler reads per second of every register, 1 to 200 (0 = no sampler)");
 module_param(heater_lease_ms, uint, 0444);
@@ -97,7 +120,10 @@ static struct i2c_device_id head_idtable[] = {
  * forced): the stepper driver's stops the engine (its reboot notifier
  * stops it earlier still, before any hook runs), the head's and the PIC's
  * make their outputs safe, the thermal driver's takes the heat sources
- * off. */
+ * off. No driver can be unbound by hand (suppress_bind_attrs) and the module
+ * is held while any file is open, so a driver's data outlives every open
+ * file and attribute access, except when root unbinds a driver one of these
+ * depends on (the 40 V regulator's): that data is freed under the open file. */
 static struct i2c_driver head = {
   .probe =  head_probe,
   .remove = head_remove,
@@ -106,6 +132,7 @@ static struct i2c_driver head = {
   .driver = {
     .name =   "glowforge_head",
     .owner =  THIS_MODULE,
+    .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(head_dt_ids),
   },
 };
@@ -132,6 +159,7 @@ static struct spi_driver pic_driver = {
   .driver = {
     .name =   "glowforge_pic",
     .owner =  THIS_MODULE,
+    .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(pic_dt_ids),
   },
 };
@@ -150,6 +178,7 @@ static struct platform_driver cnc = {
   .driver = {
     .name = "glowforge_cnc",
     .owner = THIS_MODULE,
+    .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(cnc_dt_ids)
   }
 };
@@ -168,6 +197,7 @@ static struct platform_driver thermal = {
   .driver = {
     .name = "glowforge_thermal",
     .owner = THIS_MODULE,
+    .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(thermal_dt_ids)
   }
 };

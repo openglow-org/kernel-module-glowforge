@@ -116,42 +116,19 @@ struct pwm_channel {
 int io_init_gpios(struct device_node *of_node, const struct pin_config *pin_configs, int *gpios, size_t ngpios);
 
 /**
- * Returns the address of the lowest GPIO bank for the given pin indexes.
+ * Where the device tree puts a GPIO line: the register address of the
+ * controller its property's phandle names (the controller's reg, whose
+ * first register is the data register) and the line's offset in it (the
+ * property's first GPIO cell).
  *
- * @param gpios     Array of GPIOs
- * @param ngpios    Size of the gpios array
- * @param pin_bits  Bit mask; a 1 bit in the nth place includes pin with ID
- * @return          The lowest bank address of all pins in the specified set
- *
- * @note 1 bits in positions >= NUM_GPIO_PINS are ignored.
- * @note Will not work for GPIO pins whose index is greater than the maximum
- *       bit position in the pin_set type.
+ * @param of_node  Node carrying the pin property
+ * @param name     The property's name
+ * @param bank     Set to the controller's register address
+ * @param offset   Set to the line's offset in that controller
+ * @return         0, or a negative errno when the property, the controller
+ *                 or its reg cannot be read
  */
-u32 io_base_address(int *gpios, size_t ngpios, pin_set pin_bits);
-
-/**
- * Checks the assumptions io_base_address() rests on and logs any violation.
- *
- * The bank address is derived from the Linux GPIO number, which only holds
- * while GPIO numbering follows the static alias layout, and a single base
- * address is only meaningful if every pin in the set shares one bank. Both
- * are compared against the device tree (the controller each pin's phandle
- * points at, and its reg address).
- *
- * @param dev          Device used for logging
- * @param of_node      Node carrying the pin properties
- * @param pin_configs  Pin configuration array (supplies the property names)
- * @param gpios        Array of GPIOs
- * @param ngpios       Size of the gpios array
- * @param pin_bits     Bit mask of the pins to check
- * @param base_addr    The base address io_base_address() returned for the set
- *
- * @note Warns rather than failing: a mismatch means the derived address is
- *       wrong, but the machine is more useful up with a loud log than down.
- */
-void io_verify_base_address(struct device *dev, struct device_node *of_node,
-  const struct pin_config *pin_configs, int *gpios, size_t ngpios,
-  pin_set pin_bits, u32 base_addr);
+int io_pin_bank_offset(struct device_node *of_node, const char *name, u32 *bank, u32 *offset);
 
 /**
  * Applies the given set of GPIO pin changes.

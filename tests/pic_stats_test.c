@@ -226,6 +226,29 @@ static void test_policy(void)
     CHECK(PIC_SAMPLER_DEFAULT_HZ == 50);
     CHECK(pic_sampler_rate_take(&param) == 200 && param == 200);
   }
+  /* the settle before every transaction: held to its bound and stored
+   * back; 0 (off) and the default stand as asked */
+  {
+    unsigned int us = 0;
+    CHECK(pic_settle_take(&us) == 0 && us == 0);
+    us = 500;
+    CHECK(pic_settle_take(&us) == 500 && us == 500);
+    us = PIC_SETTLE_MAX_US;
+    CHECK(pic_settle_take(&us) == PIC_SETTLE_MAX_US && us == PIC_SETTLE_MAX_US);
+    us = PIC_SETTLE_MAX_US + 1u;
+    CHECK(pic_settle_take(&us) == PIC_SETTLE_MAX_US && us == PIC_SETTLE_MAX_US);
+  }
+  /* a write of the parameter, at load or at run time (pic_settle_set):
+   * a count past the bound is held to it, 0 stands, and text that is no
+   * count is refused with the value left as it was */
+  {
+    unsigned int us = 500;
+    CHECK(pic_settle_parse("4000\n", &us) == 0 && us == PIC_SETTLE_MAX_US);
+    CHECK(pic_settle_parse("0", &us) == 0 && us == 0);
+    us = 500;
+    CHECK(pic_settle_parse("12abc", &us) == -EINVAL && us == 500);
+    CHECK(pic_settle_parse("", &us) == -EINVAL && us == 500);
+  }
 }
 
 /* A reader gets the newest read up to the stale age and not past it, and

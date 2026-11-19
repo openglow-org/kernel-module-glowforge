@@ -122,22 +122,18 @@ ssize_t cnc_buffer_add_user_data(struct cnc *self, const uint8_t __user *data, s
    * backtrack start commits its scratch5 and state under, so a write
    * cannot slip between the check and the start. */
   spin_lock_bh(&self->status_lock);
-  if (self->status.state == STATE_RUNNING && self->status.running_backward) {
-    spin_unlock_bh(&self->status_lock);
-    mutex_unlock(&self->pulsebuf_lock);
-    return -EBUSY;
-  }
+  ret = cnc_write_admit_errno(self->status.state, self->status.running_backward);
   spin_unlock_bh(&self->status_lock);
+  if (ret) { goto out; }
 
   /* read current head value from SDMA */
   ret = cnc_buffer_sync_head(self);
   if (ret) { goto out; }
 
-  /* bail if there's not enough room */
-  if (kfifo_avail(&self->pulsebuf_fifo) < count+CNC_BUFFER_GAP_SIZE) {
-    ret = -ENOMEM;
-    goto out;
-  }
+  /* bail if there's not enough room: the writer's gap stays free behind
+   * the play head (cnc_write_room_errno) */
+  ret = cnc_write_room_errno(kfifo_avail(&self->pulsebuf_fifo), count, CNC_BUFFER_GAP_SIZE);
+  if (ret) { goto out; }
 
   /* copy userspace data into fifo; */
   /* entire buffer must fit, don't allow partial copies */
@@ -236,14 +232,24 @@ int cnc_buffer_run_gate(struct cnc *self)
                             !ret && kfifo_is_empty(&self->pulsebuf_fifo));
 }
 
-/* may sleep */
-size_t cnc_buffer_get_free_space(struct cnc *self)
+/* may sleep. The head sync and the count are one hold of pulsebuf_lock,
+ * the lock every writer and every clear holds, so the index the count is
+ * read from is the one the sync just wrote. A sync that fails answers its
+ * error and no count. */
+int cnc_buffer_get_free_space(struct cnc *self, size_t *space)
 {
   size_t avail;
-  cnc_buffer_sync_head(self);
+  int ret;
+  mutex_lock(&self->pulsebuf_lock);
+  ret = cnc_buffer_sync_head(self);
   avail = kfifo_avail(&self->pulsebuf_fifo);
+  mutex_unlock(&self->pulsebuf_lock);
+  if (ret) {
+    return ret;
+  }
   /* subtract the gap size */
-  return (avail > CNC_BUFFER_GAP_SIZE) ? avail-CNC_BUFFER_GAP_SIZE : 0;
+  *space = (avail > CNC_BUFFER_GAP_SIZE) ? avail-CNC_BUFFER_GAP_SIZE : 0;
+  return 0;
 }
 
 /* may sleep */

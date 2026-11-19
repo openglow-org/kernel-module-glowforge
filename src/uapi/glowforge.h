@@ -93,13 +93,6 @@
 #define ATTR_BUTTON_LED_1         button_led_1
 #define ATTR_BUTTON_LED_2         button_led_2
 #define ATTR_BUTTON_LED_3         button_led_3
-#define ATTR_PIC_ALL              grp_all
-#define ATTR_PIC_SENSORS          grp_sensors
-#define ATTR_PIC_OUTPUTS          grp_outputs
-#define ATTR_PIC_BUTTON_LEDS      grp_button_leds
-#define ATTR_PIC_HV               grp_hv
-#define ATTR_PIC_RAW              raw
-#define ATTR_PIC_HEX              hex
 #define ATTR_PIC_MEANS            means
 #define ATTR_PIC_SNAPSHOT         snapshot
 #define ATTR_PIC_ERRORS           errors
@@ -132,7 +125,6 @@
 #define ATTR_BEAM_BASELINE        beam_baseline
 #define ATTR_BEAM_COEFFS          beam_coeffs
 #define ATTR_HEAD_FLAGS           flags
-#define ATTR_HEAD_DAC             dac
 #define ATTR_AIR_ASSIST_PWM       air_assist_pwm
 #define ATTR_AIR_ASSIST_TACH      air_assist_tach
 #define ATTR_WHITE_LED            white_led
