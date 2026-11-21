@@ -156,7 +156,8 @@ static const struct thermal_safe_ops thermal_safe_ops = {
  * circulation and airflow after an aborted cut are wanted rather than
  * stopped (the tube is hot and the workpiece may be smoldering), and a
  * pump stop/start cycle can airlock the loop. Runs from the dead man's
- * switch chain; remove and shutdown take the same steps.
+ * switch chain; remove and shutdown take the same steps, and remove then
+ * releases the pins and the PWMs, which stops the fans.
  */
 static void thermal_make_safe(struct thermal *self)
 {
@@ -395,7 +396,6 @@ static void thermal_teardown_tachs(struct thermal *self)
   for (tach_num = 0; tach_num < THERMAL_NUM_TACH_SIGNALS; tach_num++) {
     if (self->tachs[tach_num].irq_num >= 0) {
       struct tach_channel *tach = &self->tachs[tach_num];
-      disable_irq(tach->irq_num);
       free_irq(tach->irq_num, (void *)tach);
       tach->irq_num = -1;
     }
@@ -484,12 +484,11 @@ static enum hrtimer_restart heater_pwm_timer_cb(struct hrtimer *timer)
 {
   struct thermal *self = container_of(timer, struct thermal, heater_pwm_timer);
   int gpio = self->gpios[PIN_WATER_HEATER];
-  int level_now = gpio_get_value(gpio);
   int new_gpio_level;
   long long next_ns;
   s64 now_ns = ktime_get_ns();
 
-  if (thermal_lease_edge(&thermal_safe_ops, self, &self->leases, now_ns, level_now,
+  if (thermal_lease_edge(&thermal_safe_ops, self, &self->leases, now_ns,
                          &new_gpio_level, &next_ns)) {
     schedule_work(&self->heater_lapse_work);
   }

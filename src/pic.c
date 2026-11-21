@@ -143,7 +143,6 @@ static int pic_read_frames(struct spi_device *spi, enum pic_register reg,
 
   mutex_lock(&self->lock);
   pic_frame_single_read(self->txbuf, reg);
-  self->rxbuf_size = len;
   status = pic_transfer(self, spi, self->txbuf, self->rxbuf, len);
   memcpy(rx, self->rxbuf, len);
   mutex_unlock(&self->lock);
@@ -180,7 +179,6 @@ int pic_write_one_register(struct spi_device *spi, enum pic_register reg, pic_va
 #else
   pic_frame_write(&self->txbuf[0], reg, new_value);
 #endif
-  self->rxbuf_size = len;
   ret = pic_transfer(self, spi, self->txbuf, rx, len);
 
 #if VERIFY_WRITES
@@ -216,7 +214,6 @@ int pic_read_register_range(struct spi_device *spi, enum pic_register first_reg,
 
   mutex_lock(&self->lock);
   pic_frame_read_range(self->txbuf, first_reg, num_regs);
-  self->rxbuf_size = len;
   ret = pic_transfer(self, spi, self->txbuf, self->rxbuf, len);
   if (ret == 0) {
     for (i = 0; i < num_regs; i++) {
@@ -251,7 +248,6 @@ static int pic_write_range_locked(struct pic *self, struct spi_device *spi, enum
     pic_frame_write(&self->txbuf[i], first_reg+i, values[i]);
   }
 #endif
-  self->rxbuf_size = len;
   ret = pic_transfer(self, spi, self->txbuf, rx, len);
 #if VERIFY_WRITES
   if (ret == 0) {
@@ -386,7 +382,6 @@ int pic_write_data(struct spi_device *spi, const void *buf, size_t count)
 
   mutex_lock(&self->lock);
   memcpy(self->txbuf, buf, count);
-  self->rxbuf_size = count;
   ret = pic_transfer(self, spi, self->txbuf, self->rxbuf, count);
   pic_user_reply_take(self->user_rx, &self->user_rx_size, self->rxbuf, count, ret);
   mutex_unlock(&self->lock);
@@ -397,10 +392,19 @@ int pic_write_data(struct spi_device *spi, const void *buf, size_t count)
 /* Deadman switch trip notification */
 static void pic_make_safe(struct spi_device *spi)
 {
-  /* Every output zero, then an info line, below the boot's console level */
+  /* Every output zero, written once more if the first write does not take;
+   * then an info line, below the boot's console level, or an error line
+   * naming a zero that took on neither write. */
   static pic_value zeros[PIC_NUM_OUTPUT_REGISTERS] = {0};
-  pic_write_register_range(spi, PIC_FIRST_OUTPUT_REGISTER, PIC_LAST_OUTPUT_REGISTER, (char *)zeros, sizeof(zeros));
-  dev_info(&spi->dev, "making safe");
+  int ret = pic_write_register_range(spi, PIC_FIRST_OUTPUT_REGISTER, PIC_LAST_OUTPUT_REGISTER, (char *)zeros, sizeof(zeros));
+  if (ret < 0) {
+    ret = pic_write_register_range(spi, PIC_FIRST_OUTPUT_REGISTER, PIC_LAST_OUTPUT_REGISTER, (char *)zeros, sizeof(zeros));
+  }
+  if (ret < 0) {
+    dev_err(&spi->dev, "making safe: the outputs did not take zero: %d", ret);
+  } else {
+    dev_info(&spi->dev, "making safe");
+  }
 }
 
 
@@ -502,8 +506,15 @@ int pic_probe(struct spi_device *spi)
   self->dms_notifier.notifier_call = pic_dms_handler;
   dms_notifier_chain_register(&dms_notifier_list, &self->dms_notifier);
 
-  /* Set initial values */
-  pic_write_data(spi, initial_values, sizeof(initial_values));
+  /* Set initial values: written once more if the first write fails, and
+   * named in the log if neither lands; the probe goes on. */
+  ret = pic_write_data(spi, initial_values, sizeof(initial_values));
+  if (ret < 0) {
+    ret = pic_write_data(spi, initial_values, sizeof(initial_values));
+  }
+  if (ret < 0) {
+    dev_err(&spi->dev, "the initial stepper currents were not written: %d", ret);
+  }
 
   /* The sampler starts last, so no error path follows it; without it the
    * means and snapshot attributes refuse and everything else still works. */
@@ -528,12 +539,17 @@ void pic_remove(struct spi_device *spi)
   struct pic *self = spi_get_drvdata(spi);
   if (!pic_enabled) { return; }
   dev_info(&spi->dev, "%s: started", __func__);
-  pic_sampler_stop(spi);
-  pic_make_safe(spi);
-  dms_notifier_chain_unregister(&dms_notifier_list, &self->dms_notifier);
+  /* Every writer of an output goes first: the attributes (their removal
+   * waits out a store in flight), the LEDs (their unregister waits out a
+   * brightness write), the sampler (its recovery writes the outputs
+   * again). Only then the outputs go to zero, so nothing turns one back
+   * on after it. */
   sysfs_remove_link(glowforge_kobj, PIC_GROUP_NAME);
   sysfs_remove_group(&spi->dev.kobj, &pic_attr_group);
   pic_unregister_leds(spi);
+  pic_sampler_stop(spi);
+  pic_make_safe(spi);
+  dms_notifier_chain_unregister(&dms_notifier_list, &self->dms_notifier);
   mutex_destroy(&self->lock);
   dev_info(&spi->dev, "%s: done", __func__);
   return;

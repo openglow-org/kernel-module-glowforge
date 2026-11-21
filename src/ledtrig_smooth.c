@@ -53,11 +53,6 @@
 #include <linux/leds.h>
 #include <linux/slab.h>
 
-static unsigned int correction_table[256] = {
-  /* Gamma 2.2: correction_table[i] = 1023 * (i/256)^2.2 */
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 35, 36, 37, 39, 40, 42, 43, 45, 47, 48, 50, 52, 54, 55, 57, 59, 61, 63, 65, 67, 69, 71, 73, 75, 77, 79, 82, 84, 86, 88, 91, 93, 96, 98, 100, 103, 106, 108, 111, 113, 116, 119, 122, 124, 127, 130, 133, 136, 139, 142, 145, 148, 151, 154, 157, 160, 164, 167, 170, 174, 177, 180, 184, 187, 191, 194, 198, 202, 205, 209, 213, 216, 220, 224, 228, 232, 236, 240, 244, 248, 252, 256, 260, 264, 269, 273, 277, 282, 286, 290, 295, 299, 304, 309, 313, 318, 323, 327, 332, 337, 342, 347, 351, 356, 361, 366, 371, 377, 382, 387, 392, 397, 403, 408, 413, 419, 424, 430, 435, 441, 446, 452, 458, 463, 469, 475, 481, 487, 493, 498, 504, 510, 517, 523, 529, 535, 541, 547, 554, 560, 566, 573, 579, 586, 592, 599, 606, 612, 619, 626, 632, 639, 646, 653, 660, 667, 674, 681, 688, 695, 702, 710, 717, 724, 731, 739, 746, 754, 761, 769, 776, 784, 792, 799, 807, 815, 823, 830, 838, 846, 854, 862, 870, 878, 887, 895, 903, 911, 920, 928, 936, 945, 953, 962, 970, 979, 988, 996, 1005, 1014, 1023
-};
-
 
 struct ledtrig_smooth_data {
   struct timer_list timer;
@@ -67,8 +62,9 @@ struct ledtrig_smooth_data {
    * context) against the same state. */
   spinlock_t lock;
 
-  /* The fade (ledtrig_smooth_fade.h) */
+  /* The fade, and the last brightness sent (ledtrig_smooth_fade.h) */
   struct smooth_fade fade;
+  struct smooth_sent sent;
 };
 
 
@@ -82,7 +78,11 @@ static void timestep_locked(struct led_classdev *led_cdev)
   int level;
   bool running = smooth_step(&data->fade, &level);
 
-  led_set_brightness(led_cdev, correction_table[level]);
+  /* A step that changes nothing the LED shows sends nothing: a pulse's
+   * holds would otherwise write the same value every step. */
+  if (smooth_send_due(&data->sent, smooth_correction[level])) {
+    led_set_brightness(led_cdev, smooth_correction[level]);
+  }
 
   /* Once we hit the target value, we can stop iterating. */
   if (running) {
@@ -100,17 +100,29 @@ static void timestep(struct led_classdev *led_cdev)
 }
 
 
+/* A store's wake-up step, with data->lock held: it always sends, so a
+ * writer's write reaches the LED even when the level it asks is the last
+ * one sent (another writer, the PIC's safe state among them, may have
+ * changed the LED since). */
+static void wake_locked(struct led_classdev *led_cdev)
+{
+  struct ledtrig_smooth_data *data = led_get_trigger_data(led_cdev);
+  smooth_sent_reset(&data->sent);
+  timestep_locked(led_cdev);
+}
+
+
 static int level_from_raw_brightness(int raw_brightness)
 {
   /* Binary search to find the index of the given 10-bit brightness value, or */
   /* the index of the next-highest value. */
   /* Can't use bsearch() because it only finds exact matches. */
   /* The following code is adapted from linux/lib/bsearch.c. */
-  size_t start = 0, end = sizeof(correction_table)/sizeof(correction_table[0]);
+  size_t start = 0, end = sizeof(smooth_correction)/sizeof(smooth_correction[0]);
   int result, mid = 0;
   while (start < end) {
     mid = start + (end - start) / 2;
-    result = raw_brightness - correction_table[mid];
+    result = raw_brightness - smooth_correction[mid];
     if (result < 0) { end = mid; }
     else if (result > 0) { start = mid+1; }
     else { break; }
@@ -140,7 +152,7 @@ static ssize_t target_store(struct device *dev, struct device_attribute *attr, c
   if (new_target > 255) { return -EINVAL; }
   spin_lock_bh(&data->lock);
   smooth_set_target(&data->fade, new_target);
-  timestep_locked(led_cdev); /* wake up the simulation */
+  wake_locked(led_cdev);
   spin_unlock_bh(&data->lock);
   return size;
 }
@@ -164,7 +176,7 @@ static ssize_t speed_store(struct device *dev, struct device_attribute *attr, co
   if (new_speed == 0 || new_speed > SMOOTH_SPEED_MAX) { return -EINVAL; }
   spin_lock_bh(&data->lock);
   smooth_set_speed(&data->fade, new_speed);
-  timestep_locked(led_cdev); /* wake up the simulation */
+  wake_locked(led_cdev);
   spin_unlock_bh(&data->lock);
   return size;
 }
@@ -187,7 +199,7 @@ static ssize_t pulse_on_store(struct device *dev, struct device_attribute *attr,
   if (ret) { return ret; }
   spin_lock_bh(&data->lock);
   if (smooth_set_pulse_periods(&data->fade, new_on/SMOOTH_MSECS_PER_UPDATE, data->fade.pulse_off_count)) {
-    timestep_locked(led_cdev);
+    wake_locked(led_cdev);
   }
   spin_unlock_bh(&data->lock);
   return size;
@@ -211,7 +223,7 @@ static ssize_t pulse_off_store(struct device *dev, struct device_attribute *attr
   if (ret) { return ret; }
   spin_lock_bh(&data->lock);
   if (smooth_set_pulse_periods(&data->fade, data->fade.pulse_on_count, new_off/SMOOTH_MSECS_PER_UPDATE)) {
-    timestep_locked(led_cdev);
+    wake_locked(led_cdev);
   }
   spin_unlock_bh(&data->lock);
   return size;
@@ -255,6 +267,7 @@ static int smooth_activate(struct led_classdev *led_cdev)
   /* A reverse lookup in the correction table is required to set the current */
   /* value from the LED's current raw brightness value */
   smooth_fade_rest(&data->fade, level_from_raw_brightness(led_cdev->brightness));
+  smooth_sent_reset(&data->sent);
   data->led_cdev = led_cdev;
   spin_lock_init(&data->lock);
   timer_setup(&data->timer, smooth_timer_cb, 0);

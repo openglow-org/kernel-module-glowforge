@@ -23,8 +23,8 @@ all: $(TESTS)
 interlock_test: interlock_test.c ../src/cnc_interlock.c ../src/cnc_interlock.h
 	$(CC) $(CFLAGS) -o $@ interlock_test.c ../src/cnc_interlock.c
 
-backtrack_test: backtrack_test.c ../src/attr_parse.h ../src/cnc_backtrack.h ../src/cnc_cmd.h ../src/cnc_ramp.h \
-		../src/portable.h ../src/uapi/glowforge.h
+backtrack_test: backtrack_test.c ../src/attr_parse.h ../src/cnc_backtrack.h ../src/cnc_cmd.h ../src/cnc_life.h \
+		../src/cnc_ramp.h ../src/portable.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ backtrack_test.c
 
 ramp_test: ramp_test.c ../src/cnc_ramp.h

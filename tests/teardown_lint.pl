@@ -23,7 +23,36 @@
 #     or does not set .suppress_bind_attrs = true once (no unbind by hand;
 #     root's unbind of a supplier can still free a driver's data);
 #   - the stepper driver's remove does not free the fault IRQs and kill
-#     their tasklet, once, ahead of its hardware teardown;
+#     their tasklet, once, ahead of its hardware teardown; does not take
+#     the marked stop (the engine stopped, FIRE parked) as its first act,
+#     then deregister the pulse device and mark the driver data gone under
+#     fops_lock held for writing; does not cancel the charge-pump, ramp
+#     and sampler timers once each before the GPIOs' release; or does not
+#     end by giving back the device's reference to the data; or the data is
+#     allocated by devres; the probe's unwind does not free the fault IRQs
+#     and kill their tasklet where a part-way registration lands, or does
+#     not end by clearing the driver data and freeing it, once;
+#   - the pulse device's table is not the open, write, lock, seek and
+#     release (no read, no fsync);
+#   - the smooth trigger's send, a store's wake-up and a fresh trigger's
+#     reset are not their texts; the PIC's LED work does not write the
+#     value the set stored, or its unregister does not drain the queue
+#     after the four classdevs;
+#   - a name of the stepper fault injection (cnc_fault_inject,
+#     inject_fault) sits outside the part of an #ifdef GF_FAULT_INJECT
+#     region before its #else, #elif or #endif; any other preprocessor
+#     line of any .c or .h file under src/ (src/uapi/ included) names
+#     GF_FAULT_INJECT in full (a #define, #undef, #ifndef or #if); the
+#     Makefile, with every # to its line's end dropped (a recipe line's
+#     too), names GF_FAULT_INJECT in full anywhere but its two lines
+#     (ifeq ($(GF_FAULT_INJECT),1) and the -DGF_FAULT_INJECT under it), or
+#     has an include directive at a line's start; or a Kbuild file exists.
+#     The lint does not read a file outside src/ or one that is not a .c
+#     or .h, a name assembled from pieces or split by a backslash-newline,
+#     a name after a quoted # in a recipe line, or an include or a file
+#     read inside an $(eval): the CI module job's check of the default
+#     .ko (no inject_fault string, no cnc_fault_inject symbol) is what
+#     holds the rule for every shape;
 #   - a probe lacks its tree checks (the script's GPIO bank and bits, the
 #     timer's SDMA event) or the PIC's settle hold, or the PIC's level
 #     write or range write skips its 10-bit rule; the PIC settle's module
@@ -44,7 +73,7 @@
 #     device does not lock the latch for every holder; cnc_api.c's
 #     driver-data macro is not its text;
 #   - a rule header the host tests compile (cnc_backtrack.h, cnc_cmd.h,
-#     attr_parse.h, notifiers.h, and the dead-man chain's head_safe.h,
+#     cnc_life.h, attr_parse.h, notifiers.h, and the dead-man chain's head_safe.h,
 #     head_verify.h, thermal_safe.h, pic_bus.h, pic_frame.h) holds a
 #     preprocessor conditional beyond its include guard and its
 #     kernel-or-host includes, or one of those holding more than #include
@@ -131,6 +160,7 @@
 
 use strict;
 use warnings;
+use File::Find;
 
 my $dir = shift // '../src';
 my @errors;
@@ -161,8 +191,8 @@ sub cnc_op { my ($stmt) = @_; return rx(q#struct cnc \*self = ctx ; # . $stmt . 
 my %hook_body = (
   'cnc.c:cnc_shutdown' => [rx(q#struct cnc \*self = platform_get_drvdata \( pdev \) ;
     if \( !cnc_enabled \|\| !self \) \{ return ; \}
-    cnc_stop_for_shutdown \( self \) ; \}#), "the stepper driver's shutdown hook takes the reboot stop"],
-  'cnc.c:cnc_reboot_handler' => [rx(q#cnc_stop_for_shutdown \( container_of \( nb , struct cnc , reboot_notifier \) \) ;
+    cnc_stop_for_shutdown \( self , \) ; \}#), "the stepper driver's shutdown hook takes the reboot stop"],
+  'cnc.c:cnc_reboot_handler' => [rx(q#cnc_stop_for_shutdown \( container_of \( nb , struct cnc , reboot_notifier \) , \) ;
     return NOTIFY_DONE ; \}#), 'the reboot notifier stops the engine at every halt, power-off and reboot'],
   'cnc.c:cnc_stop_for_shutdown' => [rx(q#enum cnc_state was ;
     spin_lock_bh \( &self->status_lock \) ;
@@ -170,19 +200,24 @@ my %hook_body = (
     self->status.shut_down = 1 ;
     _driver_stop \( self , cnc_reboot_stop_state \( was \) \) ;
     spin_unlock_bh \( &self->status_lock \) ;
-    dev_info \( self->dev , , cnc_string_for_state \( was \) \) ; \}#),
+    dev_info \( self->dev , , why , cnc_string_for_state \( was \) \) ; \}#),
     'the shut-down mark and the stop to the reboot stop\'s state, in one hold of the lock'],
   'cnc.c:cnc_run_with_options' => [rx(q#int ret ;
     unsigned int stop_gen = 0 ;
+    enum cnc_state st ;
+    bool claimed ;
     spin_lock_bh \( &self->status_lock \) ;
     ret = cnc_shutdown_errno \( self->status.shut_down \) ;
     if \( !ret \) \{
       ret = cnc_start_claim \( &self->start , self->status.state , &stop_gen \) ;
-      if \( ret && self->status.state != STATE_RUNNING \) \{
-        if \( self->start.claimed \) \{ dev_err \( self->dev , \) ; \} else \{ dev_err \( self->dev , \) ; \}
-      \}
-    \} else \{ cnc_say_shut_down \( self \) ; \}
+    \}
+    st = self->status.state ;
+    claimed = self->start.claimed ;
     spin_unlock_bh \( &self->status_lock \) ;
+    if \( ret == -ESHUTDOWN \) \{ cnc_say_shut_down \( self \) ; \}
+    else if \( ret && st != STATE_RUNNING \) \{
+      if \( claimed \) \{ dev_err \( self->dev , \) ; \} else \{ dev_err \( self->dev , , cnc_string_for_state \( st \) \) ; \}
+    \}
     if \( ret \) \{ return ret ; \}
     ret = cnc_run_claimed \( self , opts , stop_gen \) ;
     spin_lock_bh \( &self->status_lock \) ;
@@ -227,11 +262,10 @@ my %hook_body = (
     dev_info \( self->dev , \) ; \}#), "the heat sources' pins low, then an info line"],
   'thermal.c:heater_pwm_timer_cb' => [rx(q#struct thermal \*self = container_of \( timer , struct thermal , heater_pwm_timer \) ;
     int gpio = self->gpios \[ PIN_WATER_HEATER \] ;
-    int level_now = gpio_get_value \( gpio \) ;
     int new_gpio_level ;
     long long next_ns ;
     s64 now_ns = ktime_get_ns \( \) ;
-    if \( thermal_lease_edge \( &thermal_safe_ops , self , &self->leases , now_ns , level_now ,
+    if \( thermal_lease_edge \( &thermal_safe_ops , self , &self->leases , now_ns ,
       &new_gpio_level , &next_ns \) \) \{
       schedule_work \( &self->heater_lapse_work \) ; \}
     gpio_set_value \( gpio , new_gpio_level \) ;
@@ -334,8 +368,7 @@ my %hook_body = (
   'cnc.c:cnc_op_stop_request' => [cnc_op(q#cnc_start_stop \( &self->start \) ;#), "a stop request moves the stop generation"],
   'cnc.c:cnc_op_state' => [cnc_op(q#return self->status.state ;#), "the commands read the driver's state"],
   'cnc.c:cnc_op_decel' => [cnc_op(q#_cnc_decel_start \( self \) ;#), "a stop decelerates through the controlled stop's start"],
-  'cnc.c:cnc_op_to_idle' => [cnc_op(q#self->status.state = STATE_IDLE ;
-    cnc_notify_state_changed \( self \) ;#), "the state to idle, said"],
+  'cnc.c:cnc_op_to_idle' => [cnc_op(q#self->status.state = STATE_IDLE ;#), "the state to idle"],
   'cnc.c:cnc_op_driver_stop' => [cnc_op(q#_driver_stop \( self , next \) ;#), "a stop at once is the driver stop"],
   'cnc.c:cnc_op_shutdown_pins' => [cnc_op(q#io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_shutdown_pin_changes \) ;#), "the shutdown pin set"],
   'cnc.c:cnc_op_rail_off' => [cnc_op(q#stepper_supply_off \( self \) ;#), "the 40 V rail off"],
@@ -369,7 +402,6 @@ my %hook_body = (
     "the power-off: the rail off, then the shutdown pin set"],
   'cnc.c:_driver_stop' => [rx(q#dev_dbg \( self->dev , \) ;
     epit_stop \( self->epit \) ;
-    if \( !in_softirq \( \) \) \{ hrtimer_cancel \( &self->charge_pump_timer \) ; \}
     sdma_event_disable \( self->sdmac , epit_sdma_event \( self->epit \) \) ;
     _cnc_ramp_stop \( self \) ;
     self->status.waypoint_armed = false ;
@@ -380,9 +412,13 @@ my %hook_body = (
     else \{ io_change_pins \( self->gpios , NUM_GPIO_PINS , cnc_stop_pin_changes \) ; \}
     dev_dbg \( self->dev , \) ;
     self->status.state = next_state ;
-    cnc_start_stop \( &self->start \) ;
-    cnc_notify_state_changed \( self \) ; \}#),
+    cnc_start_stop \( &self->start \) ; \}#),
     "the stop at once: the engine stopped, the pin set its rule picks, the state asked for, the stop generation moved"],
+  # What the stop at once calls between the engine's stop and the pin set:
+  # the ramp's flags cleared, and nothing else (no cancel that could wait,
+  # no console line ahead of FIRE's park).
+  'cnc.c:_cnc_ramp_stop' => [rx(q#self->status.decelerating = false ;
+    self->status.accelerating = false ; \}#), "the ramp stopped by its flags alone"],
   # The stepper faults, from the edge to the stop: the interrupt's take
   # through its rule, the tasklet's taking through its own, the stop into
   # the fault state; and the load, its faults and state through their rule,
@@ -460,18 +496,73 @@ my %hook_body = (
     spin_unlock_bh \( &self->status_lock \) ; \}#), "the final close locks the latch for every holder, and nothing more"],
   # A fresh open: the dead man's switch disarmed, no fault ignored, the
   # streaming flag as its rule says; the motor lock is not touched.
+  # The open answers -ENODEV once the remove has marked the data gone, and
+  # takes the open file's reference to the data otherwise.
   'cnc_api.c:pulsedev_open' => [rx(q#DEV_SELF_FROM_FILP \( filp \) ;
+    int ret = pulsedev_enter \( self \) ;
+    if \( ret \) \{ return ret ; \}
     if \( test_and_set_bit \( 0 , &self->pulsedev_in_use \) \) \{
-      dev_warn \( dev , PULSE_DEVICE_PATH \) ;
+      dev_warn \( self->dev , PULSE_DEVICE_PATH \) ;
+      pulsedev_leave \( self \) ;
       return -EBUSY ; \}
+    ret = cnc_get_for_open \( self \) ;
+    if \( ret \) \{
+      clear_bit \( 0 , &self->pulsedev_in_use \) ;
+      pulsedev_leave \( self \) ;
+      return ret ; \}
     self->deadman_switch_active = false ;
     self->ignored_faults = 0 ;
     spin_lock_bh \( &self->status_lock \) ;
     if \( cnc_open_resets_run_settings \( self->status.state , self->start.claimed \) \) \{
       self->status.streaming = false ; \}
     spin_unlock_bh \( &self->status_lock \) ;
-    dev_info \( dev , PULSE_DEVICE_PATH \) ;
-    return 0 ; \}#), "a fresh open's resets, the motor lock carried over"],
+    dev_info \( self->dev , PULSE_DEVICE_PATH \) ;
+    pulsedev_leave \( self \) ;
+    return 0 ; \}#), "a fresh open's resets, the motor lock carried over, the data's reference taken"],
+  # Every file operation between these: fops_lock for reading, and the gone
+  # mark's -ENODEV before anything is touched.
+  'cnc_api.c:pulsedev_enter' => [rx(q#int ret ;
+    down_read \( &self->fops_lock \) ;
+    ret = cnc_life_errno \( &self->life \) ;
+    if \( ret \) \{ up_read \( &self->fops_lock \) ; \}
+    return ret ; \}#), "a file operation enters under fops_lock, refused once the data is gone"],
+  'cnc_api.c:pulsedev_leave' => [rx(q#up_read \( &self->fops_lock \) ; \}#), "a file operation leaves fops_lock"],
+  'cnc_api.c:pulsedev_write' => [rx(q#DEV_SELF_FROM_FILP \( filp \) ;
+    ssize_t ret = pulsedev_enter \( self \) ;
+    if \( ret \) \{ return ret ; \}
+    ret = cnc_buffer_add_user_data \( self , data , count \) ;
+    pulsedev_leave \( self \) ;
+    return ret ; \}#), "a write enters before it touches the ring"],
+  'cnc_api.c:pulsedev_flock' => [rx(q#DEV_SELF_FROM_FILP \( filp \) ;
+    int ret ;
+    if \( cmd != F_SETLK && cmd != F_SETLKW \) \{ return -EINVAL ; \}
+    if \( fl->c.flc_type == F_RDLCK \) \{ return -EINVAL ; \}
+    ret = pulsedev_enter \( self \) ;
+    if \( ret \) \{ return ret ; \}
+    self->deadman_switch_active = \( fl->c.flc_type != F_UNLCK \) ;
+    dev_info \( self->dev , , \( self->deadman_switch_active \) \? : \) ;
+    pulsedev_leave \( self \) ;
+    return 0 ; \}#), "a lock arms or disarms the dead man's switch only on an exclusive or an unlock, and enters first"],
+  'cnc_api.c:pulsedev_llseek' => [rx(q#DEV_SELF_FROM_FILP \( filp \) ;
+    loff_t ret ;
+    if \( off < 0 \|\| off > PULSEDEV_LSEEK_MAX_VALID_OFFSET \|\| whence != SEEK_SET \) \{ return -EINVAL ; \}
+    ret = pulsedev_enter \( self \) ;
+    if \( ret \) \{ return ret ; \}
+    ret = cnc_clear_pulse_data \( self , \( enum cnc_lseek_options \) off \) ;
+    pulsedev_leave \( self \) ;
+    return ret ; \}#), "a seek enters before it clears"],
+  # The data's references through their rule, under life_lock; the last
+  # frees the data.
+  'cnc.c:cnc_get_for_open' => [rx(q#int ret ;
+    spin_lock \( &self->life_lock \) ;
+    ret = cnc_life_open \( &self->life \) ;
+    spin_unlock \( &self->life_lock \) ;
+    return ret ; \}#), "an open's reference through cnc_life_open"],
+  'cnc.c:cnc_put' => [rx(q#bool last ;
+    spin_lock \( &self->life_lock \) ;
+    last = cnc_life_put \( &self->life \) ;
+    spin_unlock \( &self->life_lock \) ;
+    if \( last \) \{ kfree \( self \) ; \} \}#), "a reference given back; the last frees the data"],
   # A controlled stop: its start from the ramp's flags (cnc_decel_from), and
   # FIRE parked as it starts.
   'cnc.c:_cnc_decel_start' => [rx(q#enum cnc_decel_from from = cnc_decel_from \( self->status.accelerating ,
@@ -597,10 +688,8 @@ my @define_texts = (
 # name, what it is].
 my @define_whole = (
   ['cnc_api.c', 'DEV_SELF_FROM_FILP',
-    rx(q~^ \( filp \) struct device \*dev = \( \( struct miscdevice \* \) filp->private_data \)->parent ;
-      struct cnc \*self = dev_get_drvdata \( dev \) ;
-      if \( unlikely \( !self \) \) \{ return -ENODEV ; \}$~),
-    "the fops' driver data: the device, its data, and -ENODEV with none"],
+    rx(q~^ \( filp \) struct cnc \*self = container_of \( \( struct miscdevice \* \) \( filp \)->private_data , struct cnc , pulsedev \)$~),
+    "the fops' driver data: the open file's own, through its miscdevice"],
 );
 
 # Names a file holds only so many times: its definition and the callers
@@ -633,7 +722,7 @@ my %reach = (
 # them. The host cases compile the host branch; nothing else may differ.
 # The dead-man chain's rule headers are held so: their inline functions
 # run between the close's start and the chain's last safing write.
-my %header_ifs = ('cnc_backtrack.h' => 2, 'cnc_cmd.h' => 1, 'attr_parse.h' => 2, 'notifiers.h' => 1,
+my %header_ifs = ('cnc_backtrack.h' => 2, 'cnc_cmd.h' => 1, 'cnc_life.h' => 2, 'attr_parse.h' => 2, 'notifiers.h' => 1,
                   'head_safe.h' => 1, 'head_verify.h' => 2, 'thermal_safe.h' => 2,
                   'pic_bus.h' => 1, 'pic_frame.h' => 2);
 # Names no other source may hold at all: a second writer would skip the rule.
@@ -658,6 +747,10 @@ my @must = (
      ret = dev_err_probe \( &pdev->dev , -EINVAL , \) ;
      goto failed_epit_init ; \}#), "the timer's SDMA event checked", 1],
   ['pic.c', 'pic_probe', rx(q#pic_settle_take \( &pic_settle_us \) ;#), 'the PIC settle held to its bound', 1],
+  ['pic.c', 'pic_probe', rx(q#ret = pic_write_data \( spi , initial_values , sizeof \( initial_values \) \) ;
+     if \( ret < 0 \) \{ ret = pic_write_data \( spi , initial_values , sizeof \( initial_values \) \) ; \}
+     if \( ret < 0 \) \{ dev_err \( &spi->dev , , ret \) ; \}#), 'the initial currents written once more when they fail, and named when neither lands', 1],
+  ['head.c', 'head_probe', rx(q#int head_id = head_read_held \( &id_io , HEAD_REG_ID \) ;#), "the head's identity read again when the bus drops it", 1],
   ['pic_api.c', 'pic_write_register_ascii', rx(q#ret = attr_parse_level \( buf , count , &new_value \) ;
      if \( ret \) \{ return ret ; \}
      ret = pic_write_one_register \( spi , reg , new_value \) ;#), "a PIC level read whole and held to 10 bits"],
@@ -756,8 +849,12 @@ my %chain_body = (
     pic_make_safe \( spi \) ;
     return 0 ; \}#), "the PIC made safe at the dead man's switch"],
   'pic.c:pic_make_safe' => [rx(q#static pic_value zeros \[ PIC_NUM_OUTPUT_REGISTERS \] = \{ 0 \} ;
-    pic_write_register_range \( spi , PIC_FIRST_OUTPUT_REGISTER , PIC_LAST_OUTPUT_REGISTER , \( char \* \) zeros , sizeof \( zeros \) \) ;
-    dev_info \( &spi->dev , \) ; \}#), "every PIC output zero, then an info line"],
+    int ret = pic_write_register_range \( spi , PIC_FIRST_OUTPUT_REGISTER , PIC_LAST_OUTPUT_REGISTER , \( char \* \) zeros , sizeof \( zeros \) \) ;
+    if \( ret < 0 \) \{
+      ret = pic_write_register_range \( spi , PIC_FIRST_OUTPUT_REGISTER , PIC_LAST_OUTPUT_REGISTER , \( char \* \) zeros , sizeof \( zeros \) \) ; \}
+    if \( ret < 0 \) \{ dev_err \( &spi->dev , , ret \) ; \}
+    else \{ dev_info \( &spi->dev , \) ; \} \}#),
+    "every PIC output zero, written once more when it does not take; then an info line, or an error line on a failed write's branch only"],
   'pic.c:pic_write_register_range' => [rx(q#struct pic \*self = spi_get_drvdata \( spi \) ;
     int ret ;
     int num_regs ;
@@ -786,7 +883,6 @@ my %chain_body = (
     for \( i = 0 ; i < num_regs ; i\+\+ \) \{
       pic_frame_write \( &self->txbuf \[ i \] , first_reg\+i , values \[ i \] \) ; \}
     # endif
-    self->rxbuf_size = len ;
     ret = pic_transfer \( self , spi , self->txbuf , rx , len \) ;
     # if \w+
     if \( ret == 0 \) \{
@@ -865,7 +961,7 @@ my %header_defines = (
   CNC_INTERLOCK_SWITCHES_PROP => 'cnc_interlock.h',
   NUM_STEPPER_FAULT_SIGNALS => 'cnc_pins.h',
   DEFINE_DEVICE_ATTR => 'device_attr.h',
-  (map { $_ => 'head_private.h' } qw(HEAD_REG_BITS_SET HEAD_REG_BITS_CLEAR HEAD_REG_RW_GRP HEAD_REG_RW_Z_ENABLE
+  (map { $_ => 'head_private.h' } qw(HEAD_REG_ID HEAD_REG_BITS_SET HEAD_REG_BITS_CLEAR HEAD_REG_RW_GRP HEAD_REG_RW_Z_ENABLE
      HEAD_REG_RW_Z_CURRENT HEAD_REG_RW_Z_MODE HEAD_REG_UV_LED HEAD_REG_MSR_LASER)),
   (map { $_ => 'uapi/glowforge.h' } qw(PULSE_DEVICE_PATH ATTR_RUN ATTR_STOP ATTR_HALT ATTR_DISABLE ATTR_ENABLE
      ATTR_Z_STEP ATTR_LASER_LATCH ATTR_LASER_LATCH_COOLING ATTR_STREAMING)),
@@ -1077,6 +1173,67 @@ while ($text{'glowforge.c'} =~ /\bstatic\s+struct\s+(?:platform|i2c|spi)_driver\
       unless $free >= 0 && $free < $min;
     my $n = () = $rb =~ /\btasklet_kill\b/g;
     push @errors, "cnc.c: cnc_remove kills the fault tasklet $n times, not once" unless $n == 1;
+    # The remove's first act is the marked stop (the engine stopped, FIRE
+    # parked, the shut-down mark), right after its two guards; then the
+    # pulse device's deregister and the gone mark under fops_lock held for
+    # writing, ahead of every other teardown step; and its last statement
+    # gives back the device's reference to the data.
+    push @errors, "cnc.c: cnc_remove does not take the marked stop first, then the pulse device's deregister and the gone mark under fops_lock"
+      unless $rb =~ /if\s*\(\s*!self\s*\)\s*\{\s*return\s*;\s*\}\s*cnc_stop_for_shutdown\s*\(\s*self\s*,\s*\)\s*;\s*misc_deregister\s*\(\s*&self->pulsedev\s*\)\s*;\s*down_write\s*\(\s*&self->fops_lock\s*\)\s*;\s*spin_lock\s*\(\s*&self->life_lock\s*\)\s*;\s*cnc_life_mark_gone\s*\(\s*&self->life\s*\)\s*;\s*spin_unlock\s*\(\s*&self->life_lock\s*\)\s*;\s*up_write\s*\(\s*&self->fops_lock\s*\)\s*;/;
+    push @errors, "cnc.c: cnc_remove does not end by giving back the device's reference"
+      unless $rb =~ /cnc_put\s*\(\s*self\s*\)\s*;\s*\}\s*$/;
+    for my $call (qw(cnc_stop_for_shutdown cnc_put misc_deregister cnc_life_mark_gone)) {
+      my $c = () = $rb =~ /\b$call\b/g;
+      push @errors, "cnc.c: cnc_remove calls $call $c times, not once" unless $c == 1;
+    }
+    # The stop cancels no timer (its callers cannot wait), so the remove's
+    # cancels are what leave no charge-pump or ramp callback to run on
+    # released GPIOs or freed data: once each, before the GPIOs' release.
+    my $rel = $rb =~ /\bio_release_gpios\s*\(/ ? $-[0] : -1;
+    for my $timer (qw(charge_pump_timer ramp_timer laser_sample_timer)) {
+      my $c = () = $rb =~ /\bhrtimer_cancel\s*\(\s*&self->$timer\s*\)\s*;/g;
+      my $at = $rb =~ /\bhrtimer_cancel\s*\(\s*&self->$timer\s*\)\s*;/ ? $-[0] : -1;
+      push @errors, "cnc.c: cnc_remove does not cancel $timer once, before the GPIOs' release"
+        unless $c == 1 && $at >= 0 && $rel >= 0 && $at < $rel;
+    }
+  }
+  # The probe's unwind: a fault interrupt registration that failed part way
+  # lands where every registered line is freed and the tasklet killed, and
+  # the unwind ends by clearing the driver-data pointer and freeing the data.
+  my $p = $funcs{'cnc.c'}{'cnc_probe'};
+  if (!defined $p) {
+    push @errors, 'cnc.c: no function cnc_probe';
+  } else {
+    push @errors, "cnc.c: the probe's unwind does not free the fault IRQs and kill their tasklet at failed_register_fault_irqs"
+      unless $p->{body} =~ /\bfailed_liveness_start\s*:\s*failed_register_fault_irqs\s*:\s*cnc_free_fault_irqs\s*\(\s*self\s*\)\s*;\s*tasklet_kill\s*\(\s*&self->fault_tasklet\s*\)\s*;/;
+    push @errors, "cnc.c: the probe's unwind does not end by clearing the driver data and freeing it"
+      unless $p->{body} =~ /\bfailed_mailbox_alloc\s*:\s*platform_set_drvdata\s*\(\s*pdev\s*,\s*NULL\s*\)\s*;\s*kfree\s*\(\s*self\s*\)\s*;\s*return\s+ret\s*;\s*\}\s*$/;
+    my $k = () = $p->{body} =~ /\bkfree\s*\(/g;
+    push @errors, "cnc.c: the probe frees the driver data $k times, not once" unless $k == 1;
+  }
+  # The pulse device's operations: these five and the owner, nothing else
+  # (no read, no fsync), each held whole above.
+  push @errors, "cnc_api.c: pulsedev_fops is not the open, write, lock, seek and release table"
+    unless $text{'cnc_api.c'} =~ rx(q#const struct file_operations pulsedev_fops = \{
+      \.owner = THIS_MODULE , \.open = pulsedev_open , \.write = pulsedev_write , \.flock = pulsedev_flock ,
+      \.llseek = pulsedev_llseek , \.release = pulsedev_close , \} ;#);
+  # The head's and the PIC's remove take every writer of an output away
+  # before the safe state: the attributes, and for the PIC its LEDs and its
+  # sampler, so nothing turns an output back on after it.
+  for my $row (['head.c', 'head_remove', [qw(sysfs_remove_group head_make_safe)]],
+               ['pic.c', 'pic_remove', [qw(sysfs_remove_group pic_unregister_leds pic_sampler_stop pic_make_safe)]]) {
+    my ($file, $fn, $order) = @$row;
+    my $f = $funcs{$file}{$fn};
+    if (!defined $f) { push @errors, "$file: no function $fn"; next; }
+    my @at = map { my $c = () = $f->{body} =~ /\b$_\s*\(/g; $c == 1 && $f->{body} =~ /\b$_\s*\(/ ? $-[0] : -1 } @$order;
+    my $ok = !grep { $_ < 0 } @at;
+    $ok &&= $at[$_ - 1] < $at[$_] for 1 .. $#at;
+    push @errors, "$file: $fn does not call " . join(', then ', @$order) . ', once each, in that order' unless $ok;
+  }
+  # The data is never devres's: freed only through cnc_put (and the failed
+  # probe's kfree), so an open file keeps it through a remove.
+  for my $file (grep { /^cnc/ } @files) {
+    push @errors, "$file: the stepper driver's data allocated by devres" if $text{$file} =~ /\bdevm_kzalloc\b/;
   }
 }
 for my $name (sort keys %hooks) {
@@ -1460,6 +1617,125 @@ for my $file (qw(cnc.c cnc_interlock.c)) {
     push @errors, sprintf("cnc_interlock.c:%d: %s compares a name; the switch device is matched by its node",
                           line_of($t, $-[0]), $1);
   }
+}
+
+# The LED trigger sends a step only when its value changes, and a store's
+# wake-up always sends; the PIC's LED writes keep one pending value per LED
+# and allocate nothing, so no write is dropped.
+{
+  my $t = read_src('ledtrig_smooth.c');
+  my $fn = functions($t, 'ledtrig_smooth.c');
+  my %want = (
+    timestep_locked => rx(q#if \( smooth_send_due \( &data->sent , smooth_correction \[ level \] \) \) \{
+      led_set_brightness \( led_cdev , smooth_correction \[ level \] \) ; \}#),
+    wake_locked => rx(q#smooth_sent_reset \( &data->sent \) ;
+      timestep_locked \( led_cdev \) ; \}#),
+    # A fresh trigger has sent nothing: its first step always sends.
+    smooth_activate => rx(q#smooth_fade_rest \( &data->fade , level_from_raw_brightness \( led_cdev->brightness \) \) ;
+      smooth_sent_reset \( &data->sent \) ;#),
+  );
+  for my $name (sort keys %want) {
+    push @errors, "ledtrig_smooth.c: $name does not hold the text that carries its rule"
+      unless $fn->{$name} && $fn->{$name}{body} =~ $want{$name};
+  }
+  my $sets = () = $t =~ /\bled_set_brightness\s*\(/g;
+  my $steps = () = $t =~ /\btimestep_locked\s*\(\s*led_cdev\s*\)\s*;/g;
+  push @errors, "ledtrig_smooth.c: led_set_brightness called $sets times, not once (the send rule's)" unless $sets == 1;
+  push @errors, "ledtrig_smooth.c: timestep_locked called $steps times, not twice (the timer's step and the stores' wake-up)"
+    unless $steps == 2;
+  my $p = read_src('pic_leds.c');
+  my $pf = functions($p, 'pic_leds.c');
+  push @errors, 'pic_leds.c: an LED write allocates' if $p =~ /\b(?:kzalloc|kmalloc|kcalloc|kfree)\b/;
+  push @errors, "pic_leds.c: pic_led_set does not store the latest value and queue the LED's one work item"
+    unless $pf->{pic_led_set} && $pf->{pic_led_set}{body} =~ rx(q#atomic_set \( &w->value , brightness \) ;
+      queue_work \( self->led_wq , &w->work \) ; \}#);
+  push @errors, "pic_leds.c: pic_led_set_work does not write the latest value the set stored"
+    unless $pf->{pic_led_set_work} && $pf->{pic_led_set_work}{body} =~ rx(q#^\{ struct pic_led_write \*w = container_of \( work , struct pic_led_write , work \) ;
+      pic_write_one_register \( to_spi_device \( w->self->dev \) , w->reg , \( pic_value \) atomic_read \( &w->value \) \) ; \}$#);
+  # The PIC's remove unregisters the LEDs before its make-safe; the queue's
+  # drain after every classdev is gone is what leaves no LED write to land
+  # after the make-safe.
+  push @errors, "pic_leds.c: pic_unregister_leds does not drain and drop the LED queue after the four unregisters"
+    unless $pf->{pic_unregister_leds} && $pf->{pic_unregister_leds}{body} =~ rx(q#UNREGISTER_LED_CLASSDEV \( self , button_led_3 \) ;
+      if \( self->led_wq \) \{ destroy_workqueue \( self->led_wq \) ; self->led_wq = NULL ; \} \}#);
+}
+
+# The stepper fault injection is a debug build's alone: every name of it
+# sits inside an #ifdef GF_FAULT_INJECT region, and the Makefile defines
+# GF_FAULT_INJECT only for a build made with GF_FAULT_INJECT=1.
+# A guarded span runs from an "#ifdef GF_FAULT_INJECT" line to the first
+# #else, #elif or #endif at its own depth (an #else part is the build
+# without the flag). The macro may appear in no other preprocessor line of
+# any .c or .h file under src/, its subdirectories included: no #define or
+# #undef of it, no #ifndef or #if on it (a name split by a backslash-newline
+# is not seen; the CI module job's check of the default .ko holds that).
+my @fi_sources;
+find({ no_chdir => 1, wanted => sub { push @fi_sources, $_ if -f $_ && /\.[ch]\z/ } }, $dir);
+for my $path (sort @fi_sources) {
+  (my $file = $path) =~ s{^\Q$dir\E/+}{};
+  my $t = read_src($file);
+  my (@open, @ok);
+  while ($t =~ /^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b([^\n]*)$/mg) {
+    my ($kw, $rest, $start, $end) = ($1, $2, $-[0], $+[0]);
+    my $guard = ($kw eq 'ifdef' && $rest =~ /^\s*GF_FAULT_INJECT\s*$/) ? 1 : 0;
+    if ($kw eq 'if' || $kw eq 'ifdef' || $kw eq 'ifndef') {
+      push @open, [$end, $guard];
+    } elsif (@open) {
+      my $top = $open[-1];
+      if ($top->[1]) {
+        push @ok, [$top->[0], $start];
+        $top->[1] = 0;
+      }
+      pop @open if $kw eq 'endif';
+    }
+  }
+  while ($t =~ /^[ \t]*#[ \t]*(\w+)[^\n]*\bGF_FAULT_INJECT\b[^\n]*$/mg) {
+    my ($kw, $at, $line) = ($1, $-[0], $&);
+    next if $kw eq 'ifdef' && $line =~ /^[ \t]*#[ \t]*ifdef[ \t]+GF_FAULT_INJECT[ \t]*$/;
+    push @errors, sprintf("%s:%d: GF_FAULT_INJECT in a #%s line: only the Makefile defines it, only #ifdef reads it",
+                          $file, line_of($t, $at), $kw);
+  }
+  while ($t =~ /\b(cnc_fault_inject|\w*inject_fault\w*)\b/g) {
+    my ($at, $name) = ($-[0], $1);
+    push @errors, sprintf("%s:%d: %s outside an #ifdef GF_FAULT_INJECT region", $file, line_of($t, $at), $name)
+      unless in_regions($at, @ok);
+  }
+  # The injection takes an edge as the fault interrupt does (a masked line
+  # refused), names it, then takes it. Held here as text: the function sits
+  # in its #ifdef, where the whole-function table does not look.
+  push @errors, "cnc.c: cnc_fault_inject is not the fault interrupt's rule with the line forced low, named, then taken"
+    if $file eq 'cnc.c' && $t !~ rx(q#int cnc_fault_inject \( struct cnc \*self , unsigned long line \) \{
+      if \( line >= NUM_STEPPER_FAULT_SIGNALS \) \{ return -EINVAL ; \}
+      if \( !cnc_fault_edge_pends \( 0 , self->ignored_faults , line \) \) \{ return -EPERM ; \}
+      dev_warn \( self->dev , , line \) ;
+      cnc_assert_fault \( self , line \) ;
+      return 0 ; \}#);
+}
+{
+  open(my $fh, '<', "$dir/../Makefile") or die "$dir/../Makefile: $!";
+  local $/;
+  my $mk = <$fh>;
+  close $fh;
+  # Lines joined where make joins them and every # not escaped by a
+  # backslash dropped to its line's end (a recipe line's too), the full
+  # name may appear in exactly two places: the ifeq line and the -D line
+  # under it. Any other literal mention (an assignment anywhere on a line,
+  # an $(eval) or MAKEOVERRIDES naming it, an inner-make argument naming
+  # it, a variable that holds it) is a third. A name built from pieces, or
+  # one after a quoted # in a recipe, is not seen here; the CI module
+  # job's check of the default .ko holds those.
+  (my $code = $mk) =~ s/\\\n/ /g;
+  $code =~ s/(?<!\\)#[^\n]*//g;
+  my $guarded = () = $code =~ /^ifeq \(\$\(GF_FAULT_INJECT\),1\)[ \t]*\nccflags-y \+= -DGF_FAULT_INJECT[ \t]*\nendif\b/mg;
+  my $names = () = $code =~ /GF_FAULT_INJECT/g;
+  push @errors, "Makefile: GF_FAULT_INJECT is named $names times; only the ifeq (\$(GF_FAULT_INJECT),1) line and the -DGF_FAULT_INJECT line under it may name it"
+    unless $guarded == 1 && $names == 2;
+  # The lint reads this Makefile alone: no include directive starts a
+  # line (one inside an $(eval) is not seen here).
+  while ($code =~ /^[ \t]*-?s?include[ \t]/mg) {
+    push @errors, sprintf("Makefile:%d: an include directive; the lint reads the Makefile alone", line_of($code, $-[0]));
+  }
+  push @errors, "Kbuild: the module has a Kbuild file, which this lint does not read" if -e "$dir/../Kbuild";
 }
 
 if (@errors) {

@@ -29,19 +29,16 @@
 /* LED PWMs have 10 bits of resolution */
 #define PIC_LED_MAX_BRIGHTNESS  1023
 
-/**
- * LED set commands are offloaded to a work queue; this struct encapsulates
- * the data necessary to perform such work.
- */
-struct pic_led_work {
-  struct work_struct work;
-  struct pic *self;
-  enum pic_register reg;
-  pic_value value;
-};
-
-
-#define CONFIGURE_LED_CLASSDEV(self, led) do { \
+/* Each LED's brightness write is its own work item (struct pic_led_write)
+ * on the driver's ordered queue: a set stores the latest value and queues
+ * the item, which does nothing while it is already queued, and the work
+ * writes the value it finds. A burst of sets is one write of the last
+ * value, with nothing allocated, so no set is dropped. */
+#define CONFIGURE_LED_CLASSDEV(self, led, preg) do { \
+  INIT_WORK(&self->led##_write.work, pic_led_set_work); \
+  self->led##_write.self = self; \
+  self->led##_write.reg = preg; \
+  atomic_set(&self->led##_write.value, 0); \
   self->led.name = #led; \
   self->led.default_trigger = "smooth"; \
   self->led.brightness_get = led##_get; \
@@ -63,8 +60,7 @@ struct pic_led_work {
 #define DEFINE_LED_CALLBACKS(led, reg) \
   static void led##_set(struct led_classdev *led_cdev, enum led_brightness brightness) { \
     struct pic *self = container_of(led_cdev, struct pic, led); \
-    struct spi_device *spi = to_spi_device(self->dev); \
-    pic_led_set(spi, reg, brightness); } \
+    pic_led_set(self, &self->led##_write, brightness); } \
   static enum led_brightness led##_get(struct led_classdev *led_cdev) { \
     struct pic *self = container_of(led_cdev, struct pic, led); \
     struct spi_device *spi = to_spi_device(self->dev); \
@@ -73,28 +69,20 @@ struct pic_led_work {
 
 static void pic_led_set_work(struct work_struct *work)
 {
-  struct pic_led_work *led_work = container_of(work, struct pic_led_work, work);
-  pic_write_one_register(to_spi_device(led_work->self->dev), led_work->reg, led_work->value);
-  kfree(led_work);
+  struct pic_led_write *w = container_of(work, struct pic_led_write, work);
+  pic_write_one_register(to_spi_device(w->self->dev), w->reg, (pic_value)atomic_read(&w->value));
 }
 
 
-static void pic_led_set(struct spi_device *spi, enum pic_register reg, enum led_brightness brightness)
+/* May be called from atomic context (the trigger's timer). */
+static void pic_led_set(struct pic *self, struct pic_led_write *w, enum led_brightness brightness)
 {
-  struct pic *self = spi_get_drvdata(spi);
-  struct pic_led_work *led_work;
-
   if (brightness > PIC_LED_MAX_BRIGHTNESS) { brightness = PIC_LED_MAX_BRIGHTNESS; }
 
   if (!self->led_wq) { return; }
 
-  led_work = kzalloc(sizeof(*led_work), GFP_ATOMIC);
-  if (!led_work) { return; }
-  INIT_WORK(&led_work->work, pic_led_set_work);
-  led_work->self = self;
-  led_work->reg = reg;
-  led_work->value = brightness;
-  queue_work(self->led_wq, &led_work->work);
+  atomic_set(&w->value, brightness);
+  queue_work(self->led_wq, &w->work);
 }
 
 
@@ -130,10 +118,10 @@ int pic_register_leds(struct spi_device *spi)
     return -ENOMEM;
   }
 
-  CONFIGURE_LED_CLASSDEV(self, lid_led);
-  CONFIGURE_LED_CLASSDEV(self, button_led_1);
-  CONFIGURE_LED_CLASSDEV(self, button_led_2);
-  CONFIGURE_LED_CLASSDEV(self, button_led_3);
+  CONFIGURE_LED_CLASSDEV(self, lid_led, PIC_REG_LID_LED);
+  CONFIGURE_LED_CLASSDEV(self, button_led_1, PIC_REG_BUTTON_LED1);
+  CONFIGURE_LED_CLASSDEV(self, button_led_2, PIC_REG_BUTTON_LED2);
+  CONFIGURE_LED_CLASSDEV(self, button_led_3, PIC_REG_BUTTON_LED3);
   REGISTER_LED_CLASSDEV(self, lid_led);
   REGISTER_LED_CLASSDEV(self, button_led_1);
   REGISTER_LED_CLASSDEV(self, button_led_2);

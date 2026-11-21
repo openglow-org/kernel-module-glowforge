@@ -31,6 +31,7 @@
 #include "notifiers.h"
 #include "uapi/glowforge.h"
 #include <linux/leds.h>
+#include <linux/workqueue.h>
 #include <linux/spinlock.h>
 
 /**
@@ -71,8 +72,6 @@ struct pic {
   /** DMA-safe buffers for transfers */
   struct pic_transaction *txbuf;
   struct pic_transaction *rxbuf;
-  /** Size of the most recent transfer */
-  size_t rxbuf_size;
   /** The reply to the last raw or hex write, kept apart from rxbuf, which
    *  every transfer (the sampler's, 50 times a second) overwrites; the raw
    *  and hex reads return this. Under the lock. */
@@ -85,11 +84,18 @@ struct pic {
   struct notifier_block dms_notifier;
   /** Work queue for LED brightness writes (SPI transfers). */
   struct workqueue_struct *led_wq;
-  /** LED devices */
+  /** LED devices, each with its one pending brightness write: the latest
+   *  value asked, written by the work when it runs (pic_leds.c). */
   struct led_classdev lid_led;
   struct led_classdev button_led_1;
   struct led_classdev button_led_2;
   struct led_classdev button_led_3;
+  struct pic_led_write {
+    struct work_struct work;
+    struct pic *self;
+    enum pic_register reg;
+    atomic_t value;
+  } lid_led_write, button_led_1_write, button_led_2_write, button_led_3_write;
   struct pic_sampler sampler;
 };
 

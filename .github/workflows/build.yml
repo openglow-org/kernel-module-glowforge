@@ -116,11 +116,30 @@ jobs:
 
       # KBUILD_MODPOST_WARN: a modules_prepare tree has no Module.symvers,
       # so exported-symbol resolution is deferred to the image build; the
-      # C compile itself stays -Werror.
+      # C compile itself stays -Werror. GF_MODULE_VERSION is passed as the
+      # image's recipe passes it (a version, never "dev"), so the Makefile
+      # sees the inputs the image's build gives it (the compiler and the
+      # build directory are still CI's own).
       - name: Build the module (KCFLAGS=-Werror)
         run: |
           cd module
           make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
             KERNEL_SRC="$GITHUB_WORKSPACE/kernel" \
-            KCFLAGS=-Werror KBUILD_MODPOST_WARN=1
+            KCFLAGS=-Werror KBUILD_MODPOST_WARN=1 GF_MODULE_VERSION=0.0.0+gci
           ls -la glowforge.ko
+
+      # The stepper fault injection is a debug build's alone: the module
+      # built above (as every image builds it) holds none of it, and a build
+      # made with GF_FAULT_INJECT=1 compiles it, also with -Werror.
+      - name: No fault injection in the default build; the debug build compiles
+        run: |
+          cd module
+          if grep -q inject_fault glowforge.ko || arm-linux-gnueabihf-nm glowforge.ko | grep -q fault_inject; then
+            echo "the default build carries the fault injection"; exit 1
+          fi
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
+            KERNEL_SRC="$GITHUB_WORKSPACE/kernel" clean
+          make ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- \
+            KERNEL_SRC="$GITHUB_WORKSPACE/kernel" \
+            KCFLAGS=-Werror KBUILD_MODPOST_WARN=1 GF_FAULT_INJECT=1
+          arm-linux-gnueabihf-nm glowforge.ko | grep -q ' T cnc_fault_inject$'

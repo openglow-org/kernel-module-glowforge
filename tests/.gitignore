@@ -4,7 +4,13 @@
 /heater_lease_test
 /pic_reply_test
 /head_format_test
+/ledtrig_smooth_test
+/head_verify_test
+/latch_holders_test
 /ramp_test
 /sdma_script_test
+/pwm_duty_test
+/feed_test
 /sdma.asm.h
 /pin_tables_test
+/io_host.o

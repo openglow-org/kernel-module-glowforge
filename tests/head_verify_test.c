@@ -7,7 +7,8 @@
  * is a stand-in that takes a write and does not apply it (the bus reports
  * no error), refuses a write with a bus error, or fails a read, a given
  * number of times; its group register keeps bits of its own beside the
- * ones written through the set and clear addresses.
+ * ones written through the set and clear addresses. A read the bus drops
+ * is read again (head_read_held), a bounded number of times.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -149,6 +150,21 @@ int main(void)
   head.drop = 1;
   ret = bits(0x02, 0, &got);
   CHECK(ret == 2 && head.reg[GRP] == (OWN | 0x01));
+
+  /* A read the bus drops is read again (the probe's identity read): the
+   * value of the first read that answers; every read failing gives the
+   * bus's error after HEAD_WRITE_TRIES reads, a pause between each. */
+  reset();
+  head.read_fail = 2;
+  CHECK(head_read_held(&io, WORD) == 100 && head.pauses == 2);
+  reset();
+  head.read_fail = 100;
+  CHECK(head_read_held(&io, WORD) == -EIO && head.pauses == HEAD_WRITE_TRIES - 1);
+  /* A read that answers is not read again, an answer of 0 included (a
+   * wrong ID is refused at once). */
+  reset();
+  head.reg[WORD] = 0;
+  CHECK(head_read_held(&io, WORD) == 0 && head.pauses == 0);
 
   if (failures) {
     fprintf(stderr, "head_verify_test: %d failure(s)\n", failures);

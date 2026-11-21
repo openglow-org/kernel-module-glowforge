@@ -57,6 +57,7 @@ MODULE_PARM_DESC(ring_mb, "pulse ring size in MiB (power of two, must fit "
 
 int cnc_buffer_init(struct cnc *self)
 {
+  int ret;
   if (!is_power_of_2(ring_mb) || ring_mb < 1 || ring_mb > 1024) {
     dev_warn(self->dev, "ring_mb=%u invalid (power of two 1..1024); using %u",
              ring_mb, CNC_BUFFER_DEFAULT_MB);
@@ -69,7 +70,11 @@ int cnc_buffer_init(struct cnc *self)
     dev_err(self->dev, "unable to allocate coherent buffer of size %u", self->pulsebuf_size);
     return -ENOMEM;
   }
-  return kfifo_init(&self->pulsebuf_fifo, self->pulsebuf_virt, self->pulsebuf_size);
+  ret = kfifo_init(&self->pulsebuf_fifo, self->pulsebuf_virt, self->pulsebuf_size);
+  if (ret) {
+    cnc_buffer_destroy(self);
+  }
+  return ret;
 }
 
 
@@ -108,6 +113,7 @@ static int cnc_buffer_sync_head(struct cnc *self)
 ssize_t cnc_buffer_add_user_data(struct cnc *self, const uint8_t __user *data, size_t count)
 {
   unsigned int copied;
+  bool publish;
   int ret;
 
   /* One-open exclusivity does not bound the number of writers: the
@@ -123,6 +129,7 @@ ssize_t cnc_buffer_add_user_data(struct cnc *self, const uint8_t __user *data, s
    * cannot slip between the check and the start. */
   spin_lock_bh(&self->status_lock);
   ret = cnc_write_admit_errno(self->status.state, self->status.running_backward);
+  publish = cnc_write_publishes_tail(self->status.state);
   spin_unlock_bh(&self->status_lock);
   if (ret) { goto out; }
 
@@ -148,6 +155,12 @@ ssize_t cnc_buffer_add_user_data(struct cnc *self, const uint8_t __user *data, s
   }
 
   self->pulsebuf_total_bytes += count;
+  /* With no run playing the tail is not published: the next run start
+   * publishes it (cnc_write_publishes_tail). */
+  if (!publish) {
+    mutex_unlock(&self->pulsebuf_lock);
+    return count;
+  }
   /* inform SDMA of the new tail index; just change one register. A publish
    * that fails is not rolled back: a timed-out one may still land. It
    * leaves the engine's state unknown instead, which halts a running
@@ -171,7 +184,8 @@ out:
 
 /* Only clears the necessary registers in the SDMA context, */
 /* leaving everything else (its working registers, program counter, etc) */
-/* alone. You should be able to call this while the SDMA engine is running. */
+/* alone. Called with the engine parked: a clear is refused while a run */
+/* is in flight (cnc_clear_pulse_data, the state table). */
 int cnc_buffer_clear(struct cnc *self, unsigned int flags)
 {
   bool clear_data = false;
@@ -202,7 +216,7 @@ int cnc_buffer_clear(struct cnc *self, unsigned int flags)
 
   if (clear_data) {
     kfifo_reset(&self->pulsebuf_fifo);
-    /* script needs the new head/tail indexes (they might not be 0) */
+    /* the script takes the head and tail the reset left (both 0) */
     cleared_context.scratch4 = self->pulsebuf_fifo.kfifo.out;
     cleared_context.scratch5 = self->pulsebuf_fifo.kfifo.in;
     self->pulsebuf_total_bytes = 0;
@@ -294,9 +308,14 @@ uint32_t cnc_buffer_fifo_bitmask(struct cnc *self)
 uint32_t cnc_buffer_fifo_start_phys(struct cnc *self)
 { return self->pulsebuf_phys; }
 
+/* may sleep. Read under pulsebuf_lock, the lock every writer and clear
+ * holds: the 64-bit count is two words on this core. */
 uint32_t cnc_buffer_total_bytes(struct cnc *self)
 {
+  uint64_t total;
+  mutex_lock(&self->pulsebuf_lock);
+  total = self->pulsebuf_total_bytes;
+  mutex_unlock(&self->pulsebuf_lock);
   /* Saturate for the 32-bit position ABI instead of wrapping mid-soak. */
-  return self->pulsebuf_total_bytes > 0xFFFFFFFFULL
-       ? 0xFFFFFFFFu : (uint32_t)self->pulsebuf_total_bytes;
+  return total > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)total;
 }

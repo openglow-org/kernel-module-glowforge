@@ -267,8 +267,13 @@ int head_probe(struct i2c_client *client)
   mutex_init(&self->lock);
   i2c_set_clientdata(client, self);
 
-  /* Check head identity */
-  int head_id = i2c_smbus_read_word_data(client, HEAD_REG_ID);
+  /* Check head identity: read again when the bus drops the read
+   * (head_read_held), so one dropped transaction does not leave the head
+   * unbound until a reboot. A wrong ID is not read again. */
+  const struct head_write_io id_io = {
+    NULL, head_io_read_word, head_io_pause, client,
+  };
+  int head_id = head_read_held(&id_io, HEAD_REG_ID);
   if (head_id < 0) {
     dev_err(&client->dev, "head identity read failed: %d\n", head_id);
     ret = head_id;
@@ -325,10 +330,12 @@ void head_remove(struct i2c_client *client)
   if (!head_enabled)
     return;
   dev_info(&client->dev, "%s: started", __func__);
-  head_make_safe(self);
-  dms_notifier_chain_unregister(&dms_notifier_list, &self->dms_notifier);
+  /* The attributes first (their removal waits out a store in flight), so
+   * no write turns an emitter back on after the safe state. */
   sysfs_remove_link(glowforge_kobj, HEAD_GROUP_NAME);
   sysfs_remove_group(&client->dev.kobj, &head_attr_group);
+  head_make_safe(self);
+  dms_notifier_chain_unregister(&dms_notifier_list, &self->dms_notifier);
   mutex_destroy(&self->lock);
   dev_info(&client->dev, "%s: done", __func__);
   return;

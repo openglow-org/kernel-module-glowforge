@@ -28,6 +28,7 @@
 #include "cnc_backtrack.h"
 #include "cnc_feed.h"
 #include "cnc_interlock.h"
+#include "cnc_life.h"
 #include "cnc_pins.h"
 #include "uapi/glowforge.h"
 
@@ -39,6 +40,7 @@
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rwsem.h>
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/platform_data/dma-imx-sdma.h>
@@ -332,9 +334,17 @@ int cnc_set_motor_lock(struct cnc *self, u32 motor_lock_bits);
 u32 cnc_get_motor_lock(struct cnc *self);
 
 /**
- * Called when the stepper driver's running state changes.
+ * Takes a reference to the driver data for an open file of the pulse
+ * device: 0, or -ENODEV once remove has marked the data gone. Gives one
+ * back (cnc_put); the last frees the data. Both under life_lock.
  */
-void cnc_notify_state_changed(struct cnc *self);
+int cnc_get_for_open(struct cnc *self);
+void cnc_put(struct cnc *self);
+
+#ifdef GF_FAULT_INJECT
+/** Debug builds only: a stepper fault line's edge, injected (cnc.c). */
+int cnc_fault_inject(struct cnc *self, unsigned long line);
+#endif
 
 /**
  * For debugging: dumps a human-readable printout of the SDMA context to
@@ -458,14 +468,27 @@ struct cnc_status {
 
 /**
  * Private data members.
+ *
+ * The locking is written for the uniprocessor i.MX6 Solo. Before a build
+ * for more than one core, review: the SDMA, ramp and charge-pump
+ * callbacks read and write status without status_lock; the fault
+ * interrupt reads ignored_faults in hard IRQ context; the laser sampler's
+ * counts are written and read without a lock; decay_mode[] is read without
+ * the lock its writer holds; the thermal driver drives the heater's pin
+ * after it releases heater_lock.
  */
 struct cnc {
   /** Device that owns this data */
   struct device *dev;
   /** /dev/glowforge; device for receiving pulse data from userspace. */
   struct miscdevice pulsedev;
-  /** Pointer to dirent of "state" sysfs attribute */
-  struct kernfs_node *state_attr_node;
+  /** The data's references and its gone mark (cnc_life.h): the counts
+   *  under life_lock; the mark set under fops_lock held for writing, which
+   *  every file operation holds for reading while it runs. The data is
+   *  freed at the last reference, never by devres. */
+  struct cnc_life life;
+  spinlock_t life_lock;
+  struct rw_semaphore fops_lock;
   /** Nonzero (bit 0) while /dev/glowforge is open. Not a mutex: the
    *  final close routinely runs in a task that did not open() (the
    *  broker hands the fd to inheriting children), and a mutex must be

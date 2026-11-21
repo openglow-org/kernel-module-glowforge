@@ -108,8 +108,6 @@
 #define ATTR_WATER_PUMP_ON        water_pump_on
 #define ATTR_TEC_ON               tec_on
 #define ATTR_TEC_LAPSES           tec_lapses
-#define ATTR_WATER_TEMP_1         water_temp_1
-#define ATTR_WATER_TEMP_2         water_temp_2
 
 #define ATTR_INFO                 info
 #define ATTR_Z_ENABLE             z_enable

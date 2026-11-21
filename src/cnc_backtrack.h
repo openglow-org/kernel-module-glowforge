@@ -547,6 +547,18 @@ static inline int cnc_write_admit_errno(enum cnc_state state, bool running_backw
 }
 
 /**
+ * Whether a write that was taken publishes the ring's new tail to the
+ * engine (a channel-0 transfer): only while a run plays. The state is read
+ * under pulsebuf_lock, which a run start holds through its commit, and
+ * every run start publishes the tail itself (or the dead stop, backward),
+ * so a run never starts on a tail a write left unpublished.
+ */
+static inline bool cnc_write_publishes_tail(enum cnc_state state)
+{
+  return state == STATE_RUNNING;
+}
+
+/**
  * Whether a write of @count bytes leaves the writer's gap (@gap bytes of
  * played history the writer must not overwrite) free behind it, with
  * @avail bytes free in the ring: -ENOMEM if not, 0 to take it. The gap is

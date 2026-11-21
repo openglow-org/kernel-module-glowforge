@@ -20,6 +20,18 @@ SDMA_ASSEMBLER = PERL5LIB=$(TOOLS_DIR) perl $(TOOLS_DIR)/sdma_asm.pl
 
 ccflags-y += -I$(PWD) -Wno-unknown-pragmas
 
+# The module's version, as /sys/module/glowforge/version reads it. The
+# image's recipe passes GF_MODULE_VERSION (the pin's PV and SRCREV); any
+# other build reads "dev".
+GF_MODULE_VERSION ?= dev
+ccflags-y += -DGF_MODULE_VERSION=\"$(GF_MODULE_VERSION)\"
+
+# A debug build's stepper fault injection (cnc/inject_fault): only a build
+# made with GF_FAULT_INJECT=1 holds it; no recipe passes it to a release.
+ifeq ($(GF_FAULT_INJECT),1)
+ccflags-y += -DGF_FAULT_INJECT
+endif
+
 obj-m += $(MODULE_NAME).o
 $(MODULE_NAME)-objs := $(foreach srcfile,$(SRC),$(SRC_DIR)/$(srcfile:.c=.o))
 

@@ -47,7 +47,7 @@ MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Scott Wiederhold <s.e.wiederhold@gmail.com>");
 MODULE_AUTHOR("Glowforge, Inc. <opensource@glowforge.com>");
 MODULE_DESCRIPTION("Glowforge Driver");
-MODULE_VERSION("dev");
+MODULE_VERSION(GF_MODULE_VERSION); /* the module's Makefile */
 
 /** Module parameters */
 int cnc_enabled = 1;
@@ -67,7 +67,8 @@ unsigned int pic_settle_us = 500;
 unsigned int pic_sampler_hz = PIC_SAMPLER_DEFAULT_HZ;
 /** How long a heater write above zero holds, milliseconds (heater_lease.h);
  *  held to 2000..60000. Fixed at load; the thermal driver's probe stores
- *  the lease in use here, so it reads back as held. */
+ *  the lease in use here, so it reads back as held.
+ *  The TEC's lease is this one too (thermal/tec_on). */
 unsigned int heater_lease_ms = HEATER_LEASE_MS_DEFAULT;
 
 module_param(cnc_enabled, int, 0);
@@ -111,27 +112,24 @@ static const struct of_device_id head_dt_ids[] = {
   {},
 };
 
-static struct i2c_device_id head_idtable[] = {
-  { "glowforge,head", 0 },
-  {},
-};
-
 /* Every driver has a shutdown hook (halt, power-off and reboot, orderly or
  * forced): the stepper driver's stops the engine (its reboot notifier
  * stops it earlier still, before any hook runs), the head's and the PIC's
  * make their outputs safe, the thermal driver's takes the heat sources
  * off. No driver can be unbound by hand (suppress_bind_attrs) and the module
  * is held while any file is open, so a driver's data outlives every open
- * file and attribute access, except when root unbinds a driver one of these
- * depends on (the 40 V regulator's): that data is freed under the open file. */
+ * file and attribute access. Root can still unbind a driver one of these
+ * depends on (the 40 V regulator's), which runs the stepper driver's remove
+ * under an open pulse device file: the remove stops the engine and parks
+ * FIRE first, and the file keeps the driver data, not the hardware, its
+ * operations answering -ENODEV until its final close frees the data
+ * (cnc_life.h). */
 static struct i2c_driver head = {
   .probe =  head_probe,
   .remove = head_remove,
   .shutdown = head_shutdown,
-  .id_table = head_idtable,
   .driver = {
     .name =   "glowforge_head",
-    .owner =  THIS_MODULE,
     .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(head_dt_ids),
   },
@@ -158,7 +156,6 @@ static struct spi_driver pic_driver = {
   .id_table = pic_spi_ids,
   .driver = {
     .name =   "glowforge_pic",
-    .owner =  THIS_MODULE,
     .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(pic_dt_ids),
   },
@@ -177,7 +174,6 @@ static struct platform_driver cnc = {
   .shutdown = cnc_shutdown,
   .driver = {
     .name = "glowforge_cnc",
-    .owner = THIS_MODULE,
     .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(cnc_dt_ids)
   }
@@ -196,7 +192,6 @@ static struct platform_driver thermal = {
   .shutdown = thermal_shutdown,
   .driver = {
     .name = "glowforge_thermal",
-    .owner = THIS_MODULE,
     .suppress_bind_attrs = true,
     .of_match_table = of_match_ptr(thermal_dt_ids)
   }

@@ -33,6 +33,9 @@
 #define sdma_set_reg(s,b,r) sdma_set_regs(s, b, r, sizeof(uint32_t))
 #define sdma_reg_number(r)  (offsetof(struct sdma_context_data, r) / sizeof(uint32_t))
 
+/* A channel's context address in SDMA RAM: imx-sdma's own
+ * sdma_channel_context_base() computes the same, but the kernel keeps it
+ * static, so the module cannot call it. */
 #define sdma_context_address_for_channel(ch) (0x800 + (sizeof(struct sdma_context_data)/4)*(ch))
 
 #endif

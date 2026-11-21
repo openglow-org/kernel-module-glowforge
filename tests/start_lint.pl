@@ -16,6 +16,14 @@
 #     but the four commands, or an op is named anywhere but its own
 #     definition (and the table);
 #   - _driver_stop does not move the stop generation;
+#   - a run start does not publish the ring's tail itself (the write index
+#     forward, the dead stop backward, in one context write of scratch5 to
+#     scratch7 under pulsebuf_lock, ahead of its commit, at the body's own
+#     level with no condition around it and no goto in the function), or
+#     a write to the
+#     ring publishes it when no run plays;
+#   - the 64-bit byte total is read outside pulsebuf_lock, or position
+#     bytes 20 to 31 are not zeroed;
 #   - the dead-man close does not halt in every state, or does not halt,
 #     relock the latch and run the dead-man chain, in that order, before
 #     its two log lines, or logs anywhere else (a console line ahead of the
@@ -122,10 +130,20 @@ my %rules = (
   'cnc_buffer.c:cnc_buffer_get_free_space' => [
     qr/mutex_lock\(&self->pulsebuf_lock\);\s*ret\s*=\s*cnc_buffer_sync_head\(self\);\s*avail\s*=\s*kfifo_avail\(&self->pulsebuf_fifo\);\s*mutex_unlock\(&self->pulsebuf_lock\);\s*if\s*\(ret\)\s*\{\s*return\s+ret;\s*\}/ ],
   'cnc_api.c:free_show' => [ qr/int\s+ret\s*=\s*cnc_buffer_get_free_space\(self,\s*&space\);\s*return\s+ret\s*\?\s*ret\s*:\s*scnprintf\(/ ],
-  # A write's admission and its room, through their rules.
+  # A write's admission, its room and its tail's publish, through their
+  # rules: the publish decided in the admission's hold of status_lock, and
+  # skipped, with the bytes counted, when no run plays.
   'cnc_buffer.c:cnc_buffer_add_user_data' => [
-    qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_write_admit_errno\(self->status\.state,\s*self->status\.running_backward\);\s*spin_unlock_bh\(&self->status_lock\);\s*if\s*\(ret\)\s*\{\s*goto\s+out;\s*\}/,
-    qr/ret\s*=\s*cnc_write_room_errno\(kfifo_avail\(&self->pulsebuf_fifo\),\s*count,\s*CNC_BUFFER_GAP_SIZE\);\s*if\s*\(ret\)\s*\{\s*goto\s+out;\s*\}/ ],
+    qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_write_admit_errno\(self->status\.state,\s*self->status\.running_backward\);\s*publish\s*=\s*cnc_write_publishes_tail\(self->status\.state\);\s*spin_unlock_bh\(&self->status_lock\);\s*if\s*\(ret\)\s*\{\s*goto\s+out;\s*\}/,
+    qr/ret\s*=\s*cnc_write_room_errno\(kfifo_avail\(&self->pulsebuf_fifo\),\s*count,\s*CNC_BUFFER_GAP_SIZE\);\s*if\s*\(ret\)\s*\{\s*goto\s+out;\s*\}/,
+    qr/self->pulsebuf_total_bytes\s*\+=\s*count;\s*if\s*\(!publish\)\s*\{\s*mutex_unlock\(&self->pulsebuf_lock\);\s*return\s+count;\s*\}\s*ret\s*=\s*cnc_engine_note\(self,\s*sdma_set_reg\(self->sdmac,\s*&self->pulsebuf_fifo\.kfifo\.in,\s*scratch5\),\s*CNC_XFER_CHANGES_RING\);/,
+    [ qr/\bpublish\s*=/, 1 ] ],
+  # The 64-bit total read under the lock its writers hold.
+  'cnc_buffer.c:cnc_buffer_total_bytes' => [
+    qr/mutex_lock\(&self->pulsebuf_lock\);\s*total\s*=\s*self->pulsebuf_total_bytes;\s*mutex_unlock\(&self->pulsebuf_lock\);/ ],
+  # Position bytes 20 to 31 are reserved, and read zero.
+  'cnc.c:cnc_get_position' => [
+    qr/pos->bytes_total\s*=\s*cnc_buffer_total_bytes\(self\);\s*memset\(pos->reserved,\s*0,\s*sizeof\(pos->reserved\)\);\s*return\s+0;\s*\}\s*$/ ],
   # The register the script writes is the one the tree check found.
   'cnc.c:load_sdma_script' => [ qr/\.mda\s*=\s*self->sdma_gpio_bank,/ ],
   'cnc.c:cnc_sdma_bank' => [
@@ -160,15 +178,32 @@ my %rules = (
   'cnc_api.c:resume_store' => [ qr/ret\s*=\s*cnc_resume_value\(raw_value,\s*&value\);\s*if\s*\(ret\)\s*\{\s*return\s+ret;\s*\}/ ],
   'cnc.c:fault_tasklet_fn' => [ qr/if\s*\(cnc_fault_halts\(t\.taken,\s*CNC_FATAL_FAULTS,\s*self->status\.state\)\)\s*\{\s*_driver_stop\(self,\s*STATE_FAULT\);\s*stopped\s*=\s*true;\s*\}/ ],
   'cnc_api.c:pulsedev_close' => [
-    qr/^static\s+int\s+pulsedev_close\(struct\s+inode\s*\*inode,\s*struct\s+file\s*\*filp\)\s*\{\s*DEV_SELF_FROM_FILP\(filp\);\s*enum\s+cnc_state\s+st\s*=\s*cnc_state\(self\);\s*bool\s+armed\s*=\s*self->deadman_switch_active;\s*if\s*\(armed\)\s*\{\s*cnc_halt\(self\);\s*\}\s*cnc_laser_latch_close\(self\);\s*if\s*\(armed\s*&&\s*st\s*==\s*STATE_RUNNING\)\s*\{\s*dms_notifier_call_chain\(&dms_notifier_list,\s*0,\s*NULL\);\s*\}\s*dev_info\(dev,\s*PULSE_DEVICE_PATH\s*,\s*cnc_string_for_state\(st\),\s*armed\s*\?\s*:\s*\);\s*if\s*\(armed\s*&&\s*st\s*==\s*STATE_RUNNING\)\s*\{\s*dev_warn\(dev,\s*PULSE_DEVICE_PATH\s*\);\s*\}\s*clear_bit\(0,\s*&self->pulsedev_in_use\);\s*return\s+0;\s*\}\s*$/,
+    # After the remove (the data marked gone) the close gives back its
+    # reference and touches nothing; otherwise the halt, the latch lock and
+    # the dead-man chain, then the lines, then the reference.
+    qr/^static\s+int\s+pulsedev_close\(struct\s+inode\s*\*inode,\s*struct\s+file\s*\*filp\)\s*\{\s*DEV_SELF_FROM_FILP\(filp\);\s*enum\s+cnc_state\s+st;\s*bool\s+armed;\s*if\s*\(pulsedev_enter\(self\)\)\s*\{\s*cnc_put\(self\);\s*return\s+0;\s*\}\s*st\s*=\s*cnc_state\(self\);\s*armed\s*=\s*self->deadman_switch_active;\s*if\s*\(armed\)\s*\{\s*cnc_halt\(self\);\s*\}\s*cnc_laser_latch_close\(self\);\s*if\s*\(armed\s*&&\s*st\s*==\s*STATE_RUNNING\)\s*\{\s*dms_notifier_call_chain\(&dms_notifier_list,\s*0,\s*NULL\);\s*\}\s*dev_info\(self->dev,\s*PULSE_DEVICE_PATH\s*,\s*cnc_string_for_state\(st\),\s*armed\s*\?\s*:\s*\);\s*if\s*\(armed\s*&&\s*st\s*==\s*STATE_RUNNING\)\s*\{\s*dev_warn\(self->dev,\s*PULSE_DEVICE_PATH\s*\);\s*\}\s*clear_bit\(0,\s*&self->pulsedev_in_use\);\s*pulsedev_leave\(self\);\s*cnc_put\(self\);\s*return\s+0;\s*\}\s*$/,
     [ qr/\b(?:dev_\w+|pr_\w+|printk\w*|WARN\w*)\s*\(/, 2 ] ],
   'cnc.c:cnc_set_step_frequency' => [ $rates ],
   'cnc.c:cnc_set_ramp_rate_hz_per_s' => [ $rates ],
   'cnc.c:cnc_run_with_options' => [
     qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_shutdown_errno\(self->status\.shut_down\);\s*if\s*\(!ret\)\s*\{\s*ret\s*=\s*cnc_start_claim\(&self->start,\s*self->status\.state,\s*&stop_gen\);/,
-    qr/spin_unlock_bh\(&self->status_lock\);\s*if\s*\(ret\)\s*\{\s*return\s+ret;\s*\}\s*ret\s*=\s*cnc_run_claimed\(self,\s*opts,\s*stop_gen\);\s*spin_lock_bh\(&self->status_lock\);\s*cnc_start_release\(&self->start\);\s*spin_unlock_bh\(&self->status_lock\);\s*return\s+ret;\s*\}\s*$/,
+    # The refusal's one line after the lock is given back, and nothing
+    # between it and the return of a refusal but the lines.
+    qr/st\s*=\s*self->status\.state;\s*claimed\s*=\s*self->start\.claimed;\s*spin_unlock_bh\(&self->status_lock\);\s*if\s*\(ret\s*==\s*-ESHUTDOWN\)\s*\{\s*cnc_say_shut_down\(self\);\s*\}\s*else\s+if\s*\(ret\s*&&\s*st\s*!=\s*STATE_RUNNING\)\s*\{\s*if\s*\(claimed\)\s*\{\s*dev_err\(self->dev,\s*\);\s*\}\s*else\s*\{\s*dev_err\(self->dev,\s*,\s*cnc_string_for_state\(st\)\);\s*\}\s*\}\s*if\s*\(ret\)\s*\{\s*return\s+ret;\s*\}\s*ret\s*=\s*cnc_run_claimed\(self,\s*opts,\s*stop_gen\);\s*spin_lock_bh\(&self->status_lock\);\s*cnc_start_release\(&self->start\);\s*spin_unlock_bh\(&self->status_lock\);\s*return\s+ret;\s*\}\s*$/,
     [ qr/\breturn\b/, 2 ] ],
+  # Every run start publishes the ring's tail itself, under pulsebuf_lock
+  # and ahead of its commit: the write index for a forward run, the dead
+  # stop for a backward one, all three scratch words in one context write
+  # (a write at idle publishes nothing, cnc_write_publishes_tail). The
+  # publish stands at the body's own level, straight after the backtrack's
+  # refusal and straight before its own failure's return: no condition
+  # wraps it.
   'cnc.c:cnc_run_claimed' => [
+    qr/uint32_t\s+regs\[3\];/,
+    qr/\A[^{]*\{(?:[^{}]|(\{(?:[^{}]++|(?-1))*\}))*?mutex_lock\(&self->pulsebuf_lock\);\s*if\s*\(opts\.backward\)\s*\{[^{}]*\{[^{}]*return\s+-EPERM;\s*\}\s*\}\s*regs\[0\]\s*=\s*\(!opts\.backward\)\s*\?\s*self->pulsebuf_fifo\.kfifo\.in\s*:\s*cnc_buffer_backtrack_dead_stop\(self\);\s*regs\[1\]\s*=\s*\(!opts\.backward\)\s*\?\s*0x00000001\s*:\s*0xFFFFFFFF;\s*regs\[2\]\s*=\s*num_steps;\s*ret\s*=\s*cnc_engine_note\(self,\s*sdma_set_regs\(self->sdmac,\s*regs,\s*scratch5,\s*sizeof\(regs\)\),\s*CNC_XFER_CHANGES_RING\);\s*if\s*\(ret\)\s*\{[^{}]*mutex_unlock\(&self->pulsebuf_lock\);\s*return\s+ret;\s*\}(?:(?!spin_lock_bh).)*spin_lock_bh\(&self->status_lock\);\s*faulted\s*=/s,
+    [ qr/\bsdma_set_regs\s*\(/, 1 ],
+    # No goto: none can jump from above the lock past the publish.
+    [ qr/\bgoto\b/, 0 ],
     qr/spin_lock_bh\(&self->status_lock\);\s*faulted\s*=\s*cnc_start_faulted\(self->status\.triggered_faults,\s*\(u32\)self->pending_faults,\s*_cnc_live_faults\(self\),\s*self->ignored_faults\);\s*ret\s*=\s*cnc_run_commit_errno\(faulted,\s*cnc_start_stopped\(&self->start,\s*stop_gen\),\s*self->status\.state,\s*self->status\.engine_unknown,\s*self->status\.shut_down\);/,
     qr/\}\s*else\s+if\s*\(!ret\)\s*\{\s*bool\s+waypoint_armed\s*=\s*\(num_steps\s*>\s*0\);\s*self->status\.state\s*=\s*STATE_RUNNING;/,
     qr/self->status\.state\s*=\s*STATE_RUNNING;/,

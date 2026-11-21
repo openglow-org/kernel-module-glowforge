@@ -39,6 +39,12 @@
 #include <stdbool.h>
 #endif
 
+/** The LED's 10-bit brightness for each fade level: gamma 2.2,
+ *  smooth_correction[i] = floor(1023 * (i/255)^2.2). */
+static const unsigned int smooth_correction[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 35, 36, 37, 39, 40, 42, 43, 45, 47, 48, 50, 52, 54, 55, 57, 59, 61, 63, 65, 67, 69, 71, 73, 75, 77, 79, 82, 84, 86, 88, 91, 93, 96, 98, 100, 103, 106, 108, 111, 113, 116, 119, 122, 124, 127, 130, 133, 136, 139, 142, 145, 148, 151, 154, 157, 160, 164, 167, 170, 174, 177, 180, 184, 187, 191, 194, 198, 202, 205, 209, 213, 216, 220, 224, 228, 232, 236, 240, 244, 248, 252, 256, 260, 264, 269, 273, 277, 282, 286, 290, 295, 299, 304, 309, 313, 318, 323, 327, 332, 337, 342, 347, 351, 356, 361, 366, 371, 377, 382, 387, 392, 397, 403, 408, 413, 419, 424, 430, 435, 441, 446, 452, 458, 463, 469, 475, 481, 487, 493, 498, 504, 510, 517, 523, 529, 535, 541, 547, 554, 560, 566, 573, 579, 586, 592, 599, 606, 612, 619, 626, 632, 639, 646, 653, 660, 667, 674, 681, 688, 695, 702, 710, 717, 724, 731, 739, 746, 754, 761, 769, 776, 784, 792, 799, 807, 815, 823, 830, 838, 846, 854, 862, 870, 878, 887, 895, 903, 911, 920, 928, 936, 945, 953, 962, 970, 979, 988, 996, 1005, 1014, 1023
+};
+
 /** The fade's step, milliseconds. */
 #define SMOOTH_MSECS_PER_UPDATE 20
 
@@ -232,6 +238,29 @@ static inline bool smooth_step(struct smooth_fade *s, int *level)
   lv = s->value.ipart;
   *level = lv < 0 ? 0 : lv > 255 ? 255 : lv;
   return !settled;
+}
+
+/** The last brightness the trigger sent its LED, or -1 before the first:
+ *  a fade step whose corrected value equals it sends nothing (each send is
+ *  a PIC register write with its settle). */
+struct smooth_sent {
+  int last;
+};
+
+static inline void smooth_sent_reset(struct smooth_sent *s)
+{
+  s->last = -1;
+}
+
+/** Whether @value is to be sent: only when it differs from the last value
+ *  sent, which it then becomes. */
+static inline bool smooth_send_due(struct smooth_sent *s, int value)
+{
+  if (value == s->last) {
+    return false;
+  }
+  s->last = value;
+  return true;
 }
 
 #endif

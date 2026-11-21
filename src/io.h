@@ -34,7 +34,6 @@
  * Macros for conversion between Linux GPIO numbers, bank/pin pairs,
  * and bank register addresses. (i.MX6)
  */
-#define GPIO_PIN_NUMBER(bank,pin)       (((bank)-1)*32 + pin)
 #define GPIO_BANK_FROM_PIN_NUMBER(gpio) (((gpio)/32)+1)
 #define GPIO_BASE_ADDRESS(bank)         (0x209C000 + ((bank)-1)*0x4000)
 #define PIN_FROM_GPIO(gpio)             ((gpio) & 31)
@@ -148,16 +147,6 @@ void io_change_pins(int *gpios, size_t ngpios, const struct pin_change_set *chan
 void io_release_gpios(int *gpios, size_t ngpios);
 
 /**
- * Applies a set of pin changes, then releases a set of GPIOs.
- * Useful in a cleanup function to restore pins to a safe state before
- * releasing them.
- *
- * @param gpios       Array of GPIOs to release
- * @param ngpios      Size of the gpios array
- * @param change_set  Pin changes to apply before releasing the GPIOs
- */
-
-/**
  * Initializes a set of PWM channels.
  *
  * @param of_node       Pointer to the device tree node that specifies channel mapping
@@ -189,11 +178,11 @@ int io_pwm_set_duty_cycle(struct pwm_channel *pwm_channel, u16 duty);
 u16 io_pwm_get_duty_cycle(struct pwm_channel *pwm_channel);
 
 /**
- * Releases a set of PWM channels.
- * All are set to a duty cycle of 0 before being released.
+ * Releases a set of PWM channels: each one disabled (its output stops),
+ * then put. A channel already released is skipped.
  *
- * @param gpios   Array of GPIOs to release
- * @param ngpios  Size of the gpios array
+ * @param pwm_channels  Channels to release
+ * @param npwms         Number of channels
  */
 void io_release_pwms(struct pwm_channel *pwm_channels, size_t npwms);
 

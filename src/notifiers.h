@@ -33,8 +33,9 @@
  * See cnc_api.c for more information on the deadman switch.
  *
  * The chain is blocking: handlers make their hardware safe over sleeping
- * buses (PIC register zeroing is a sync SPI transfer, thermal safing
- * reconfigures PWMs), so it may only be traversed from process context.
+ * buses (PIC register zeroing is a sync SPI transfer, the head's safe
+ * state is held I2C writes that sleep between tries; the thermal loop's
+ * is GPIO writes), so it may only be traversed from process context.
  * The one trip point is the pulse device release. The panic path must
  * not call it: nothing that sleeps can run at panic time, so panic
  * safing is limited to the atomic motion stop (see cnc_panic_handler)

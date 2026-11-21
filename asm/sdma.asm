@@ -154,6 +154,7 @@ read_byte:
 
   # if high bit is set, it's a power level
   btsti r2, 7
+  # This branch and the relay's bt start are near their range: the next instruction in the main loop needs another relay.
   bt do_power
 
   # if running through data backwards, invert direction bits
@@ -396,7 +397,7 @@ alldone_wait:
 # if the previously-processed byte was a power level change, bit 1 of r1 will be set
 do_power:
   btsti r1, 1   # don't process two power level changes in a row
-  bt endbyte    # if so, wait for the next interrupt
+  bt endbyte    # if so, this power byte is dropped (not applied)
 
   # if running backwards, ignore all power changes
   ld r0, (r7, 30) # get increment

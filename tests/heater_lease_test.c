@@ -246,7 +246,7 @@ static int run_edges(long long from, long long to)
   long long now, next_ns;
   int ended = 0, level;
   for (now = from; now <= to; now += 10 * MS) {
-    ended += thermal_lease_edge(&lease_ops, NULL, &L, now, 0, &level, &next_ns);
+    ended += thermal_lease_edge(&lease_ops, NULL, &L, now, &level, &next_ns);
   }
   return ended;
 }
@@ -283,7 +283,7 @@ static void test_lease_sequences(void)
   CHECK(run_edges(t0_ns, end - 10 * MS) == 0);
   CHECK(pins == 0 && L.tec_lapses == 0);
   steps_reset();
-  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, 0, &level, &next_ns) == 1);
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, &level, &next_ns) == 1);
   CHECK(strcmp(steps, "(0)") == 0 && pin_locked && L.tec_on == 0 && L.tec_lapses == 1);
   pins = 0;
   CHECK(run_edges(end, end + 10000 * MS) == 0);
@@ -327,11 +327,20 @@ static void test_lease_sequences(void)
   CHECK(thermal_heater_store(&lease_ops, NULL, &L, HEATER_DUTY_MAX, t0_ns, HEATER_LEASE_MS_DEFAULT) == 0);
   CHECK(thermal_heater_store(&lease_ops, NULL, &L, 70000, t0_ns + MS, HEATER_LEASE_MS_DEFAULT) == -1);
   CHECK(strcmp(steps, "()()") == 0 && L.heater_duty == HEATER_DUTY_MAX && L.heater_until_ns == end);
-  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end - 10 * MS, 0, &level, &next_ns) == 0);
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end - 10 * MS, &level, &next_ns) == 0);
   CHECK(level == 1 && next_ns == HEATER_PWM_PERIOD_NS);
   pins = 0;
-  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, 1, &level, &next_ns) == 1);
+  CHECK(thermal_lease_edge(&lease_ops, NULL, &L, end, &level, &next_ns) == 1);
   CHECK(level == 0 && L.heater_duty == 0 && L.heater_lapses == 1 && pins == 0);
+
+  /* A duty between off and full alternates the pin from the level the
+   * timer kept, whatever the pad reads: on, then off. */
+  memset(&L, 0, sizeof(L));
+  CHECK(thermal_heater_store(&lease_ops, NULL, &L, HEATER_DUTY_MAX / 2, t0_ns, HEATER_LEASE_MS_DEFAULT) == 0);
+  thermal_lease_edge(&lease_ops, NULL, &L, t0_ns + MS, &level, &next_ns);
+  CHECK(level == 1 && L.heater_level == 1);
+  thermal_lease_edge(&lease_ops, NULL, &L, t0_ns + 2 * MS, &level, &next_ns);
+  CHECK(level == 0 && L.heater_level == 0);
 }
 
 /* The thermal driver's teardown steps, recorded in the order taken. A hold

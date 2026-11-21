@@ -87,4 +87,26 @@ static inline int head_write_held(const struct head_write_io *io, int wreg, int 
   return last_err ? last_err : -EIO;
 }
 
+/**
+ * Read @reg until a read answers, at most HEAD_WRITE_TRIES reads
+ * HEAD_WRITE_PAUSE_MS apart, on a bus that drops transactions: the
+ * register's value from the first read that answers, or the last read's
+ * negative errno. A value is never read again, whatever it is (the
+ * caller judges it).
+ */
+static inline int head_read_held(const struct head_write_io *io, int reg)
+{
+  int got = -EIO;
+  int i;
+
+  for (i = 0; i < HEAD_WRITE_TRIES; i++) {
+    if (i)
+      io->pause_ms(io->ctx, HEAD_WRITE_PAUSE_MS);
+    got = io->read(io->ctx, reg);
+    if (got >= 0)
+      return got;
+  }
+  return got;
+}
+
 #endif

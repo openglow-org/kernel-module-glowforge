@@ -50,6 +50,7 @@
 #include <linux/panic_notifier.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 
 /** Module parameters */
 extern int cnc_enabled;
@@ -278,8 +279,11 @@ int cnc_get_position(struct cnc *self, struct cnc_position *pos)
   if (ret != 0) {
     return ret;
   }
-  /* Splice in the total number of bytes enqueued */
+  /* Splice in the total number of bytes enqueued. Bytes 20 to 31 are
+   * reserved: the fetch filled them with the script's scratch5 to
+   * scratch7, which they do not publish. */
   pos->bytes_total = cnc_buffer_total_bytes(self);
+  memset(pos->reserved, 0, sizeof(pos->reserved));
   return 0;
 }
 
@@ -399,13 +403,12 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
 {
   dev_dbg(self->dev, "stopping cut...");
   epit_stop(self->epit);
-  /* Stop the HV-watchdog feed. From softirq (SDMA callback, ramp timer)
-   * skip the synchronous cancel: the callback self-terminates as soon as it
-   * sees the state leave RUNNING, costing at most one extra ~200 ms feed
-   * with all output lines already forced low. */
-  if (!in_softirq()) {
-    hrtimer_cancel(&self->charge_pump_timer);
-  }
+  /* The HV-watchdog feed is not canceled here: every caller holds
+   * status_lock with bottom halves off or runs in a softirq (the SDMA
+   * callback, the ramp timer, the fault tasklet), where a synchronous
+   * cancel may not wait. The feed's callback ends itself once it sees the
+   * state leave RUNNING, at most one more ~200 ms feed with every output
+   * line already forced low; remove cancels the timer. */
   sdma_event_disable(self->sdmac, epit_sdma_event(self->epit));
   _cnc_ramp_stop(self);
 
@@ -430,7 +433,6 @@ static void _driver_stop(struct cnc *self, enum cnc_state next_state)
   dev_dbg(self->dev, "stopped.");
   self->status.state = next_state;
   cnc_start_stop(&self->start);
-  cnc_notify_state_changed(self);
 }
 
 
@@ -496,16 +498,13 @@ static void _cnc_ramp_start(struct cnc *self)
 
 
 /**
- * Stops a controlled acceleration/deceleration.
- * Must be called with status_lock held when in kernel context.
+ * Stops a controlled acceleration/deceleration. Called by _driver_stop
+ * alone, with status_lock held or in a softirq, so the ramp timer is not
+ * canceled here: its callback finds neither flag set and ends itself
+ * (remove cancels the timer).
  */
 static void _cnc_ramp_stop(struct cnc *self)
 {
-  /* If called by ramp_update_tasklet_fn, don't cancel the timer, because */
-  /* we're already running in a tasklet and the kernel doesn't like that */
-  if (!in_softirq()) {
-    hrtimer_cancel(&self->ramp_timer);
-  }
   self->status.decelerating = false;
   self->status.accelerating = false;
 }
@@ -751,7 +750,7 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
   if (opts.backward) {
     uint32_t max_steps = cnc_buffer_max_backtrack_length(self);
     if (num_steps > max_steps) {
-      dev_err(self->dev, "backtrack of %u steps refused; %u retained",
+      dev_err(self->dev, "backtrack of %u bytes refused; %u retained",
               num_steps, max_steps);
       mutex_unlock(&self->pulsebuf_lock);
       return -EPERM;
@@ -833,6 +832,7 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
    * (cnc_engine_note). The rules are cnc_start_faulted and
    * cnc_run_commit_errno (cnc_backtrack.h). */
   spin_lock_bh(&self->status_lock);
+  /* A line that reads asserted with nothing latched refuses the run: an ignored_faults change or a glitch at the read costs one refused start. */
   faulted = cnc_start_faulted(self->status.triggered_faults, (u32)self->pending_faults,
                               _cnc_live_faults(self), self->ignored_faults);
   ret = cnc_run_commit_errno(faulted, cnc_start_stopped(&self->start, stop_gen),
@@ -870,8 +870,6 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
                              gpio_get_value(self->gpios[PIN_LASER_LATCH_RESET]))) {
       gpio_direction_output(self->gpios[PIN_LASER_ON], 0);
     }
-
-    cnc_notify_state_changed(self);
 
     dev_dbg(self->dev, "starting cut...");
     beam_detect_latch_reset(self);
@@ -916,24 +914,29 @@ static int cnc_run_with_options(struct cnc *self, struct cnc_run_options opts)
 {
   int ret;
   unsigned int stop_gen = 0;
+  enum cnc_state st;
+  bool claimed;
 
   spin_lock_bh(&self->status_lock);
   /* Nothing starts once the reboot stop has run (cnc_backtrack.h). */
   ret = cnc_shutdown_errno(self->status.shut_down);
   if (!ret) {
     ret = cnc_start_claim(&self->start, self->status.state, &stop_gen);
-    /* A run already in flight is refused with nothing logged. */
-    if (ret && self->status.state != STATE_RUNNING) {
-      if (self->start.claimed) {
-        dev_err(self->dev, "run refused: another run start is in progress");
-      } else {
-        dev_err(self->dev, "cannot start in fault state");
-      }
-    }
-  } else {
-    cnc_say_shut_down(self);
   }
+  st = self->status.state;
+  claimed = self->start.claimed;
   spin_unlock_bh(&self->status_lock);
+  /* One line per refusal, its own reason, written after the lock is
+   * released; a run already in flight is refused with nothing logged. */
+  if (ret == -ESHUTDOWN) {
+    cnc_say_shut_down(self);
+  } else if (ret && st != STATE_RUNNING) {
+    if (claimed) {
+      dev_err(self->dev, "run refused: another run start is in progress");
+    } else {
+      dev_err(self->dev, "run refused: the driver is in state '%s'", cnc_string_for_state(st));
+    }
+  }
   if (ret) {
     return ret;
   }
@@ -1050,7 +1053,6 @@ static void cnc_op_to_idle(void *ctx)
 {
   struct cnc *self = ctx;
   self->status.state = STATE_IDLE;
-  cnc_notify_state_changed(self);
 }
 
 static void cnc_op_driver_stop(void *ctx, enum cnc_state next)
@@ -1375,9 +1377,9 @@ static enum hrtimer_restart charge_pump_timer_cb(struct hrtimer *timer)
   struct cnc *self = container_of(timer, struct cnc, charge_pump_timer);
   enum cnc_state state = self->status.state;
   u32 now = (u32)jiffies;
-  /* Feed the HV watchdog only while a cut is genuinely in progress; if the
-   * driver left RUNNING (stop, fault, underrun), let the feed die even when
-   * the synchronous cancel in _driver_stop was skipped. A token older than
+  /* Feed the HV watchdog only while a cut is genuinely in progress; once the
+   * driver has left RUNNING (stop, fault, underrun), the feed ends itself
+   * here: a stop cancels no timer, and remove cancels this one. A token older than
    * the lease ends the feed for the rest of this run: the next run start
    * primes it again (cnc_feed_now). */
   if (!cnc_feed_now(state, &self->liveness, now)) {
@@ -1799,6 +1801,31 @@ static irqreturn_t cnc_fault_irq_handler(int irq, void *dev_id)
 }
 
 
+#ifdef GF_FAULT_INJECT
+/* Debug builds only: the module's Makefile defines GF_FAULT_INJECT for a
+ * build made with GF_FAULT_INJECT=1, and a build without it holds none of
+ * this. A stepper fault line's falling edge, taken as the fault interrupt
+ * takes one whose line reads asserted (cnc_fault_edge_pends with the line
+ * low): pending, and the fault tasklet scheduled, which latches the fault
+ * and stops a run. 0, -EINVAL for no such line, or -EPERM for a line
+ * ignored_faults masks, as a masked line's edge is ignored. The line is
+ * logged before the edge is taken, so no log line stands between the edge
+ * and the stop. */
+int cnc_fault_inject(struct cnc *self, unsigned long line)
+{
+  if (line >= NUM_STEPPER_FAULT_SIGNALS) {
+    return -EINVAL;
+  }
+  if (!cnc_fault_edge_pends(0, self->ignored_faults, line)) {
+    return -EPERM;
+  }
+  dev_warn(self->dev, "fault injection: stepper fault line %lu", line);
+  cnc_assert_fault(self, line);
+  return 0;
+}
+#endif
+
+
 static int cnc_register_fault_irqs(struct cnc *self)
 {
   int i;
@@ -1885,12 +1912,14 @@ static void beam_detect_latch_reset(struct cnc *self)
  *                   fed and the laser dies within its timeout), asserts
  *                   the laser latch reset, and de-energizes the steppers.
  *
- * Deliberately NOT done: _driver_stop() (cancels an hrtimer, which can wait
- * on a callback that will never run again, and notifies sysfs), the
- * regulator (sleeps), and the DMS chain (blocking; SPI and I2C safing).
+ * Deliberately NOT done: _driver_stop() (it needs status_lock held, which
+ * the dying context may already hold, and its other steps are not needed
+ * for the park), the regulator (sleeps), and the DMS chain (blocking; SPI
+ * and I2C safing).
  * Taking it twice (an oops, then its panic) repeats the same writes. */
 static void cnc_atomic_safe(struct cnc *self)
 {
+  /* The head is not written here (it is on I2C): an emitter lit at a panic stays lit until the next probe makes the head safe. */
   epit_stop(self->epit);
   io_change_pins(self->gpios, NUM_GPIO_PINS, cnc_shutdown_pin_changes);
 }
@@ -1944,8 +1973,10 @@ static int cnc_die_handler(struct notifier_block *nb, unsigned long action, void
  * 40 V rail is left as it is, as the panic notifier leaves it: the reset
  * that follows takes the rest. Taking it twice (the notifier, then the
  * shutdown hook) repeats the same writes. An emergency restart and a
- * panic run neither (the panic and die notifiers cover those). */
-static void cnc_stop_for_shutdown(struct cnc *self)
+ * panic run neither (the panic and die notifiers cover those). The
+ * driver's remove takes the same stop first (cnc_remove); @why names the
+ * caller in the log line, written after the stop. */
+static void cnc_stop_for_shutdown(struct cnc *self, const char *why)
 {
   enum cnc_state was;
   spin_lock_bh(&self->status_lock);
@@ -1953,12 +1984,12 @@ static void cnc_stop_for_shutdown(struct cnc *self)
   self->status.shut_down = 1;
   _driver_stop(self, cnc_reboot_stop_state(was));
   spin_unlock_bh(&self->status_lock);
-  dev_info(self->dev, "shutdown: the engine stopped (it was %s)", cnc_string_for_state(was));
+  dev_info(self->dev, "%s: the engine stopped (it was %s)", why, cnc_string_for_state(was));
 }
 
 static int cnc_reboot_handler(struct notifier_block *nb, unsigned long action, void *data)
 {
-  cnc_stop_for_shutdown(container_of(nb, struct cnc, reboot_notifier));
+  cnc_stop_for_shutdown(container_of(nb, struct cnc, reboot_notifier), "shutdown");
   return NOTIFY_DONE;
 }
 
@@ -1966,7 +1997,29 @@ void cnc_shutdown(struct platform_device *pdev)
 {
   struct cnc *self = platform_get_drvdata(pdev);
   if (!cnc_enabled || !self) { return; }
-  cnc_stop_for_shutdown(self);
+  cnc_stop_for_shutdown(self, "shutdown");
+}
+
+
+int cnc_get_for_open(struct cnc *self)
+{
+  int ret;
+  spin_lock(&self->life_lock);
+  ret = cnc_life_open(&self->life);
+  spin_unlock(&self->life_lock);
+  return ret;
+}
+
+
+void cnc_put(struct cnc *self)
+{
+  bool last;
+  spin_lock(&self->life_lock);
+  last = cnc_life_put(&self->life);
+  spin_unlock(&self->life_lock);
+  if (last) {
+    kfree(self);
+  }
 }
 
 
@@ -1983,12 +2036,17 @@ int cnc_probe(struct platform_device *pdev)
   if (!cnc_enabled) { dev_info(&pdev->dev, "%s: disabled, skipping", __func__); return 0; }
   dev_info(&pdev->dev, "%s: started", __func__);
 
-  /* Allocate driver data */
-  self = devm_kzalloc(&pdev->dev, sizeof(*self), GFP_KERNEL);
+  /* Allocate driver data. Not devres's: the data is freed at the later of
+   * the remove and the final close of a pulse device file still open then
+   * (cnc_life.h, cnc_put); a failed probe frees it below. */
+  self = kzalloc(sizeof(*self), GFP_KERNEL);
   if (!self) {
     return -ENOMEM;
   }
   self->dev = &pdev->dev;
+  cnc_life_init(&self->life);
+  spin_lock_init(&self->life_lock);
+  init_rwsem(&self->fops_lock);
 
   spin_lock_init(&self->status_lock);
   mutex_init(&self->pulsebuf_lock);
@@ -2186,11 +2244,6 @@ int cnc_probe(struct platform_device *pdev)
     dev_err(&pdev->dev, "failed to register attribute group");
     goto failed_create_group;
   }
-  self->state_attr_node = sysfs_get_dirent(pdev->dev.kobj.sd, STR(ATTR_STATE));
-  if (!self->state_attr_node) {
-    ret = dev_err_probe(&pdev->dev, -ENODEV, "could not get node for state attribute");
-    goto failed_get_dirent;
-  }
 
   /* Add a link in /sys/glowforge */
   ret = sysfs_create_link(glowforge_kobj, &pdev->dev.kobj, CNC_GROUP_NAME);
@@ -2248,23 +2301,16 @@ failed_pulsedev_register:
 failed_interlock_register:
   sysfs_remove_link(glowforge_kobj, CNC_GROUP_NAME);
 failed_create_link:
-  {
-    /* NULL first: a fault IRQ's tasklet can call
-     * cnc_notify_state_changed concurrently. */
-    struct kernfs_node *state_node = self->state_attr_node;
-    self->state_attr_node = NULL;
-    sysfs_put(state_node);
-  }
-failed_get_dirent:
   sysfs_remove_group(&pdev->dev.kobj, &cnc_attr_group);
 failed_create_group:
   cnc_liveness_stop(self);
 failed_liveness_start:
-  /* The fault IRQs are devm-owned and would stay live until devres runs,
-   * after the GPIOs below are gone: free them now, and no tasklet may run
-   * on driver data that is about to be freed. */
-  cnc_free_fault_irqs(self);
 failed_register_fault_irqs:
+  /* The fault IRQs are devm-owned and would stay live until devres runs,
+   * after the GPIOs below are gone and the driver data is freed: free every
+   * one registered so far (a registration that failed part way included;
+   * a line never registered reads 0 and is skipped), then their tasklet. */
+  cnc_free_fault_irqs(self);
   tasklet_kill(&self->fault_tasklet);
 failed_regulator_get:
 failed_load_sdma_script:
@@ -2288,6 +2334,11 @@ failed_buffer_init:
   dma_free_coherent(self->dev, sizeof(*self->sdma_mailbox), self->sdma_mailbox,
     self->sdma_mailbox_phys);
 failed_mailbox_alloc:
+  /* The channel's callback is cleared and nothing else holds the data:
+   * misc_register is the probe's last fallible step, so no file was ever
+   * opened. */
+  platform_set_drvdata(pdev, NULL);
+  kfree(self);
   return ret;
 }
 
@@ -2295,23 +2346,35 @@ failed_mailbox_alloc:
 void cnc_remove(struct platform_device *pdev)
 {
   struct cnc *self = platform_get_drvdata(pdev);
-  struct kernfs_node *state_node;
   if (!cnc_enabled) { return; }
   if (!self) { return; } /* probe never set drvdata (failed early) */
-  dev_info(&pdev->dev, "%s: started", __func__);
-  /* Remove every userspace surface FIRST, so no open() and no attribute
+  /* The engine stopped and FIRE parked before anything else, the reboot
+   * stop's own steps in one hold of status_lock: the EPIT stopped, the
+   * shutdown pin set (FIRE high impedance, LASER_ON_HEAD and the charge
+   * pump low, the laser latch reset asserted, the drivers in reset), and
+   * the driver marked shut down, so an enable or a run start still in
+   * flight on a sysfs file or on an open pulse device is refused at its
+   * commit. A run started by hand with the latch unlocked by hand, or a
+   * job lit when root unbinds the 40 V regulator, is dark from here. */
+  cnc_stop_for_shutdown(self, "remove");
+  /* Remove every userspace surface, so no open() and no attribute
    * access can race the hardware teardown below. The link lives on the
    * shared /sys/glowforge kobject, not the device's. */
   misc_deregister(&self->pulsedev);
+  /* A file still open (root's unbind of the 40 V regulator runs this
+   * remove under it) keeps the data, not the hardware: once the mark is
+   * set, with no file operation in flight, each answers -ENODEV
+   * (cnc_life.h). */
+  down_write(&self->fops_lock);
+  spin_lock(&self->life_lock);
+  cnc_life_mark_gone(&self->life);
+  spin_unlock(&self->life_lock);
+  up_write(&self->fops_lock);
+  dev_info(&pdev->dev, "%s: started", __func__);
   /* Detaching from the switch device leaves INTERLOCK_LATCH_RESET high. */
   cnc_interlock_unregister(&self->interlock);
   sysfs_remove_link(glowforge_kobj, CNC_GROUP_NAME);
   sysfs_remove_group(&pdev->dev.kobj, &cnc_attr_group);
-  /* NULL first: the fault tasklet can call cnc_notify_state_changed
-   * concurrently; then drop the dirent reference instead of leaking it. */
-  state_node = self->state_attr_node;
-  self->state_attr_node = NULL;
-  sysfs_put(state_node);
   /* The fault IRQs first, then their tasklet, as the probe's unwind does:
    * they are devm-owned and would stay live until devres runs, after the
    * GPIOs and the channel below are gone, and a fault edge in between
@@ -2339,5 +2402,7 @@ void cnc_remove(struct platform_device *pdev)
   /* Last: nothing above may touch the engine once its clocks are released. */
   sdma_put_channel(self->sdmac);
   dev_info(&pdev->dev, "%s: done", __func__);
-  return;
+  /* The device's reference: the data goes now, or at the final close of a
+   * pulse device file still open. */
+  cnc_put(self);
 }

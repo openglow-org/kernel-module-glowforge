@@ -31,22 +31,52 @@
 
 #pragma mark - Character device fops
 
-/* miscdevice sets filp's private_data pointer to itself. The driver cannot
- * be unbound by hand (suppress_bind_attrs, glowforge.c) and an open file
- * holds the module (the fops' owner), so the driver data outlives every open
- * file, except when root unbinds a driver this one depends on: its data is
- * then freed under the open file. No probe, no data: -ENODEV. */
+/* miscdevice sets filp's private_data pointer to itself, and it sits in the
+ * driver data. An open file holds a reference to that data (cnc_life.h), so
+ * the data outlives every open file, through a remove too (root's unbind of
+ * the 40 V regulator runs the remove under an open file); an open file
+ * also holds the module (the fops' owner). */
 #define DEV_SELF_FROM_FILP(filp) \
-  struct device *dev = ((struct miscdevice *)filp->private_data)->parent; \
-  struct cnc *self = dev_get_drvdata(dev); \
-  if (unlikely(!self)) { return -ENODEV; }
+  struct cnc *self = container_of((struct miscdevice *)(filp)->private_data, struct cnc, pulsedev)
+
+/* Every file operation runs between these two, holding fops_lock for
+ * reading: the remove marks the data gone holding it for writing, so an
+ * operation runs wholly before the mark, with the hardware there, or
+ * answers -ENODEV after it and touches nothing. */
+static int pulsedev_enter(struct cnc *self)
+{
+  int ret;
+  down_read(&self->fops_lock);
+  ret = cnc_life_errno(&self->life);
+  if (ret) {
+    up_read(&self->fops_lock);
+  }
+  return ret;
+}
+
+static void pulsedev_leave(struct cnc *self)
+{
+  up_read(&self->fops_lock);
+}
 
 static int pulsedev_open(struct inode *inode, struct file *filp)
 {
   DEV_SELF_FROM_FILP(filp);
+  int ret = pulsedev_enter(self);
+  if (ret) {
+    return ret;
+  }
   if (test_and_set_bit(0, &self->pulsedev_in_use)) {
-    dev_warn(dev, PULSE_DEVICE_PATH " is in use");
+    dev_warn(self->dev, PULSE_DEVICE_PATH " is in use");
+    pulsedev_leave(self);
     return -EBUSY;
+  }
+  /* The open file's reference, given back at its final close. */
+  ret = cnc_get_for_open(self);
+  if (ret) {
+    clear_bit(0, &self->pulsedev_in_use);
+    pulsedev_leave(self);
+    return ret;
   }
   /* A fresh open must not inherit the previous holder's armed dead man's
    * switch; the new holder arms its own with flock(LOCK_EX). Nor the
@@ -63,7 +93,8 @@ static int pulsedev_open(struct inode *inode, struct file *filp)
     self->status.streaming = false;
   }
   spin_unlock_bh(&self->status_lock);
-  dev_info(dev, PULSE_DEVICE_PATH " opened");
+  dev_info(self->dev, PULSE_DEVICE_PATH " opened");
+  pulsedev_leave(self);
   return 0;
 }
 
@@ -71,14 +102,24 @@ static int pulsedev_open(struct inode *inode, struct file *filp)
 static int pulsedev_close(struct inode *inode, struct file *filp)
 {
   DEV_SELF_FROM_FILP(filp);
+  enum cnc_state st;
+  bool armed;
+  /* After the remove there is no hardware to stop (the remove stopped the
+   * engine, parked FIRE and powered the steppers off): the reference is
+   * all the close gives back. */
+  if (pulsedev_enter(self)) {
+    cnc_put(self);
+    return 0;
+  }
   /* If the deadman switch is active, halt the driver. The halt and the
    * latch relock come first, then the dead-man chain (its handlers log
    * below the console's level), the log lines last: a line at the console's
    * level prints on the serial console in this context, milliseconds a
    * line, and a lit run would play on through a line written ahead of the
    * halt. The lines say what was read before the halt. */
-  enum cnc_state st = cnc_state(self);
-  bool armed = self->deadman_switch_active;
+  st = cnc_state(self);
+  armed = self->deadman_switch_active;
+  /* With no dead man armed this close is no stop: a start in flight on another path still commits, and plays dark under the relock below. */
   if (armed) {
     /* Halt, not disable: dropping the 40 V rail is exactly the fast
      * off/on bounce that can wedge the stepper drivers, and crash
@@ -92,20 +133,14 @@ static int pulsedev_close(struct inode *inode, struct file *filp)
   if (armed && st == STATE_RUNNING) {
     dms_notifier_call_chain(&dms_notifier_list, 0, NULL);
   }
-  dev_info(dev, PULSE_DEVICE_PATH " closed, driver state is '%s', dms is %s",
+  dev_info(self->dev, PULSE_DEVICE_PATH " closed, driver state is '%s', dms is %s",
     cnc_string_for_state(st), armed ? "active" : "inactive");
   if (armed && st == STATE_RUNNING) {
-    dev_warn(dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
+    dev_warn(self->dev, PULSE_DEVICE_PATH " closed while locked and driver is running! Emergency stop.");
   }
   clear_bit(0, &self->pulsedev_in_use);
-  return 0;
-}
-
-
-
-/** Currently, no data is returned when /dev/glowforge is read. */
-static ssize_t pulsedev_read(struct file *filp, char __user *data, size_t count, loff_t *offp)
-{
+  pulsedev_leave(self);
+  cnc_put(self);
   return 0;
 }
 
@@ -113,19 +148,20 @@ static ssize_t pulsedev_read(struct file *filp, char __user *data, size_t count,
 static ssize_t pulsedev_write(struct file *filp, const char __user *data, size_t count, loff_t *offp)
 {
   DEV_SELF_FROM_FILP(filp);
-  return cnc_buffer_add_user_data(self, data, count);
-}
-
-
-static int pulsedev_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
-{
-  return 0;
+  ssize_t ret = pulsedev_enter(self);
+  if (ret) {
+    return ret;
+  }
+  ret = cnc_buffer_add_user_data(self, data, count);
+  pulsedev_leave(self);
+  return ret;
 }
 
 
 static int pulsedev_flock(struct file *filp, int cmd, struct file_lock *fl)
 {
   DEV_SELF_FROM_FILP(filp);
+  int ret;
   if (cmd != F_SETLK && cmd != F_SETLKW) {
     return -EINVAL;
   }
@@ -134,9 +170,14 @@ static int pulsedev_flock(struct file *filp, int cmd, struct file_lock *fl)
   if (fl->c.flc_type == F_RDLCK) {
     return -EINVAL;
   }
+  ret = pulsedev_enter(self);
+  if (ret) {
+    return ret;
+  }
   /* Arm or disarm the dead man's switch */
   self->deadman_switch_active = (fl->c.flc_type != F_UNLCK);
-  dev_info(dev, "dms is %s", (self->deadman_switch_active) ? "active" : "inactive");
+  dev_info(self->dev, "dms is %s", (self->deadman_switch_active) ? "active" : "inactive");
+  pulsedev_leave(self);
   return 0;
 }
 
@@ -150,10 +191,17 @@ static int pulsedev_flock(struct file *filp, int cmd, struct file_lock *fl)
 static loff_t pulsedev_llseek(struct file *filp, loff_t off, int whence)
 {
   DEV_SELF_FROM_FILP(filp);
+  loff_t ret;
   if (off < 0 || off > PULSEDEV_LSEEK_MAX_VALID_OFFSET || whence != SEEK_SET) {
     return -EINVAL;
   }
-  return cnc_clear_pulse_data(self, (enum cnc_lseek_options)off);
+  ret = pulsedev_enter(self);
+  if (ret) {
+    return ret;
+  }
+  ret = cnc_clear_pulse_data(self, (enum cnc_lseek_options)off);
+  pulsedev_leave(self);
+  return ret;
 }
 
 
@@ -326,15 +374,6 @@ static ssize_t underruns_show(struct device *dev, struct device_attribute *attr,
 }
 
 
-void cnc_notify_state_changed(struct cnc *self)
-{
-  /* safe to call from atomic context */
-  if (self->state_attr_node) {
-    sysfs_notify_dirent(self->state_attr_node);
-  }
-}
-
-
 
 /* A command attribute's write (attr_command): the command is called only
  * for a text it takes. A run and an enable take "1" alone, with one
@@ -437,6 +476,21 @@ static ssize_t resume_store(struct device *dev, struct device_attribute *attr, c
 
 
 
+#ifdef GF_FAULT_INJECT
+/* Debug builds only (cnc_fault_inject): a write of a stepper fault line's
+ * number, 0 to 2, takes that line's edge as if its line read asserted. */
+static ssize_t inject_fault_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+  struct cnc *self = dev_get_drvdata(dev);
+  unsigned long line;
+  int ret = kstrtoul(buf, 10, &line);
+  if (ret) { return ret; }
+  ret = cnc_fault_inject(self, line);
+  return (ret == 0) ? count : ret;
+}
+static DEVICE_ATTR(inject_fault, S_IWUSR, NULL, inject_fault_store);
+#endif
+
 DEFINE_COMMAND_ATTR(ATTR_RUN);
 DEFINE_COMMAND_ATTR(ATTR_STOP);
 DEFINE_COMMAND_ATTR(ATTR_HALT);
@@ -507,6 +561,9 @@ static struct attribute *cnc_attrs[] = {
   DEV_ATTR_PTR(ATTR_INTERLOCK_LATCH_RESET),
   DEV_ATTR_PTR(ATTR_BUTTON_LATCH),
   DEV_ATTR_PTR(ATTR_CHARGE_PUMP_ALIVE),
+#ifdef GF_FAULT_INJECT
+  &dev_attr_inject_fault.attr,
+#endif
   NULL
 };
 
@@ -517,9 +574,7 @@ const struct attribute_group cnc_attr_group = {
 const struct file_operations pulsedev_fops = {
   .owner    = THIS_MODULE,
   .open     = pulsedev_open,
-  .read     = pulsedev_read,
   .write    = pulsedev_write,
-  .fsync    = pulsedev_fsync,
   .flock    = pulsedev_flock,
   .llseek   = pulsedev_llseek,
   .release  = pulsedev_close,

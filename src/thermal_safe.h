@@ -79,6 +79,9 @@ struct thermal_leases {
   unsigned short heater_duty;
   long long heater_until_ns;
   unsigned int heater_lapses;
+  /** The level the timer last drove the heater's pin to: the next edge's
+   *  phase, kept here, not read back from the pad. */
+  int heater_level;
   /** The TEC's state (0 or 1), its lease's end, and the leases that ran
    *  out with it on. */
   unsigned short tec_on;
@@ -157,20 +160,21 @@ static inline int thermal_heater_store(const struct thermal_safe_ops *o, void *c
 }
 
 /** One edge of the heater's timer at @now_ns, under the heater's lock: the
- *  heater's look at its lease and its next level from @level_now
- *  (heater_pwm_edge: *@heater_level, *@next_ns), then the TEC's look at its
- *  lease (heater_lease_tick), and the TEC's pin driven low only where that
- *  look ended the lease (a write drives it otherwise). Returns whether
- *  either look ended a lease. */
+ *  heater's look at its lease and its next level from the level it kept
+ *  (heater_pwm_edge: *@heater_level, *@next_ns, and the level kept for the
+ *  next edge), then the TEC's look at its lease (heater_lease_tick), and
+ *  the TEC's pin driven low only where that look ended the lease (a write
+ *  drives it otherwise). Returns whether either look ended a lease. */
 static inline int thermal_lease_edge(const struct thermal_safe_ops *o, void *ctx,
-                                     struct thermal_leases *l, long long now_ns, int level_now,
+                                     struct thermal_leases *l, long long now_ns,
                                      int *heater_level, long long *next_ns)
 {
   int lapsed, tec_lapsed;
 
   o->lock(ctx);
   lapsed = heater_pwm_edge(&l->heater_duty, l->heater_until_ns, now_ns, &l->heater_lapses,
-                           level_now, heater_level, next_ns);
+                           l->heater_level, heater_level, next_ns);
+  l->heater_level = *heater_level;
   tec_lapsed = heater_lease_tick(&l->tec_on, l->tec_until_ns, now_ns, &l->tec_lapses);
   if (tec_lapsed) {
     o->tec_pin(ctx, 0);

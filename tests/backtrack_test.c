@@ -60,7 +60,11 @@
  *     driver into the fault state, and the state the driver loads in over
  *     its fault lines;
  *   - the mark an oops leaves is the reboot stop's: a halt after it leaves
- *     a state no enable and no run start is taken from.
+ *     a state no enable and no run start is taken from;
+ *   - the driver data's life (src/cnc_life.h): freed at the later of the
+ *     remove and the final close of a file open then, never before; once
+ *     the remove has marked it gone, every file operation answers -ENODEV
+ *     and an open takes no reference.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -73,6 +77,7 @@
 #include "attr_parse.h"
 #include "cnc_backtrack.h"
 #include "cnc_cmd.h"
+#include "cnc_life.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -963,6 +968,44 @@ static void test_write_admission(void)
   CHECK(cnc_write_room_errno(GAP + 100u, 100u, GAP) == 0);
   CHECK(cnc_write_room_errno(GAP + 99u, 100u, GAP) == -ENOMEM);
   CHECK(cnc_write_room_errno(RING, 0xffffffffull, GAP) == -ENOMEM);
+  /* The tail is published to the engine only while a run plays. */
+  CHECK(cnc_write_publishes_tail(STATE_RUNNING));
+  CHECK(!cnc_write_publishes_tail(STATE_IDLE));
+  CHECK(!cnc_write_publishes_tail(STATE_UNDERRUN));
+  CHECK(!cnc_write_publishes_tail(STATE_DISABLED));
+  CHECK(!cnc_write_publishes_tail(STATE_FAULT));
+}
+
+/* The driver data is freed at the later of the remove and the final close
+ * of a file open then; once the remove has marked it gone, every file
+ * operation answers -ENODEV and an open takes no reference. */
+static void test_driver_data_life(void)
+{
+  struct cnc_life l;
+
+  /* No file open: the remove's own reference is the last. */
+  cnc_life_init(&l);
+  CHECK(cnc_life_errno(&l) == 0);
+  cnc_life_mark_gone(&l);
+  CHECK(cnc_life_put(&l));
+
+  /* A file closed before the remove: its close frees nothing. */
+  cnc_life_init(&l);
+  CHECK(cnc_life_open(&l) == 0);
+  CHECK(!cnc_life_put(&l));
+  cnc_life_mark_gone(&l);
+  CHECK(cnc_life_put(&l));
+
+  /* A file open through the remove (the regulator's unbind): the remove
+   * frees nothing, the file's operations answer -ENODEV, a second open
+   * is refused with no reference taken, and the final close frees. */
+  cnc_life_init(&l);
+  CHECK(cnc_life_open(&l) == 0);
+  cnc_life_mark_gone(&l);
+  CHECK(!cnc_life_put(&l));
+  CHECK(cnc_life_errno(&l) == -ENODEV);
+  CHECK(cnc_life_open(&l) == -ENODEV);
+  CHECK(cnc_life_put(&l));
 }
 
 /* The resume's value: signed or the unsigned form of a negative, the
@@ -1099,6 +1142,7 @@ int main(void)
   test_motor_settings();
   test_open_resets();
   test_write_admission();
+  test_driver_data_life();
   test_resume_value();
   test_fault_halts();
   test_fault_taking();

@@ -9,7 +9,9 @@
  * client's), put out at every step of its cycle, settles dark with its target
  * at 0; a fade from dark to any level at any of their speeds settles on that
  * level, 255 included. The attribute writes are replayed in the writers'
- * order, each followed by the step its store handler takes.
+ * order, each followed by the step its store handler takes. A step whose
+ * corrected brightness equals the last one sent sends nothing
+ * (smooth_send_due).
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -152,10 +154,38 @@ static void test_fade_settles_on_its_level(void)
   }
 }
 
+/* A pulse's slow stretches send nothing twice: over two cycles of the
+ * breathing pattern (patterns[5]), a step is sent only when the brightness
+ * it corrects to (smooth_correction, as the module sends it) differs from
+ * the last one sent, the first step always. */
+static void test_same_level_not_sent(void)
+{
+  struct led l;
+  struct smooth_sent sent;
+  int cycle = (patterns[5].on + patterns[5].off) / SMOOTH_MSECS_PER_UPDATE;
+  int sends = 0, last = -1, repeat = 0;
+
+  smooth_fade_rest(&l.f, 0);
+  l.timer = false;
+  smooth_sent_reset(&sent);
+  pattern(&l, patterns[5].level, patterns[5].on, patterns[5].off, patterns[5].speed);
+  for (int i = 0; i < 2 * cycle; i++) {
+    step(&l);
+    if (smooth_send_due(&sent, (int)smooth_correction[l.level])) {
+      repeat += ((int)smooth_correction[l.level] == last);
+      last = (int)smooth_correction[l.level];
+      sends++;
+    }
+  }
+  CHECK(sends > 0 && sends < 2 * cycle && repeat == 0,
+        "%d sends over %d steps, %d repeated", sends, 2 * cycle, repeat);
+}
+
 int main(void)
 {
   test_put_out_reads_zero();
   test_fade_settles_on_its_level();
+  test_same_level_not_sent();
   if (failures) {
     fprintf(stderr, "ledtrig_smooth_test: %d failure(s)\n", failures);
     return 1;
