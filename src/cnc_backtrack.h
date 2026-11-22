@@ -203,13 +203,31 @@ static inline int cnc_run_gate_errno(bool unknown, int sync_err, bool empty)
 struct cnc_start {
   unsigned int generation; /* moved by every stop request and driver stop */
   bool claimed;            /* a run start holds the claim */
+  unsigned int requests;   /* moved by every stop request alone (cnc/stop_requests) */
 };
 
-/** A stop request (stop, halt, disable, the dead-man close) or a driver
- *  stop, in any state. */
+/** A driver stop (the end of a run or a backward run, a fault, the
+ *  underrun), in any state: the stop generation moves. */
 static inline void cnc_start_stop(struct cnc_start *s)
 {
   s->generation++;
+}
+
+/** A stop request (stop, halt, disable, the dead-man close), in any state,
+ *  taken or refused: the stop generation moves, and so does the count of
+ *  stop requests, which a driver stop never moves. A writer that knows its
+ *  own requests tells another writer's stop from them by the count, at
+ *  idle and under a ramp too, where a stop changes nothing. */
+static inline void cnc_start_stop_request(struct cnc_start *s)
+{
+  s->generation++;
+  s->requests++;
+}
+
+/** The count of stop requests since the module loaded, wrapping. */
+static inline unsigned int cnc_start_requests(const struct cnc_start *s)
+{
+  return s->requests;
 }
 
 /**

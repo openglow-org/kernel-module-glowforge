@@ -297,6 +297,7 @@ int cnc_get_charge_pump_alive(struct cnc *self);
 int cnc_get_interlock_latch_reset(struct cnc *self);
 int cnc_get_laser_on_sampled(struct cnc *self);
 int cnc_get_laser_pgood_sampled(struct cnc *self);
+unsigned int cnc_get_stop_requests(struct cnc *self);
 int cnc_get_interlock_circuit(struct cnc *self);
 
 /**

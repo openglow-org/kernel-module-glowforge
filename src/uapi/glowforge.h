@@ -70,6 +70,7 @@
 #define ATTR_MAX_BACKTRACK        max_backtrack
 #define ATTR_STREAMING            streaming
 #define ATTR_UNDERRUNS            underruns
+#define ATTR_STOP_REQUESTS        stop_requests
 #define ATTR_SDMA_CONTEXT         sdma_context
 #define ATTR_X_MODE               x_mode
 #define ATTR_X_DECAY              x_decay

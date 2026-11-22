@@ -292,15 +292,17 @@ my %only_in = (
 # The run start's claim (self->start): the functions that may write it (a
 # stop request, the claim and its release, or the claim's address passed
 # to anything but a reader), and those that may only read it (its address
-# to cnc_start_rates_errno, cnc_motor_setting_errno or cnc_start_stopped,
+# to cnc_start_rates_errno, cnc_motor_setting_errno, cnc_start_stopped or
+# cnc_start_requests,
 # or its claimed flag read).
 my %start_writers = map { $_ => 1 } qw(cnc.c:_driver_stop cnc.c:cnc_op_stop_request
                                        cnc.c:cnc_run_with_options);
 my %start_readers = map { $_ => 1 } (keys %start_writers, qw(cnc.c:cnc_set_step_frequency
                                      cnc.c:cnc_set_ramp_rate_hz_per_s cnc.c:cnc_run_claimed
                                      cnc.c:cnc_set_microstep_mode cnc.c:cnc_set_decay_mode
-                                     cnc.c:cnc_set_motor_lock cnc_api.c:pulsedev_open));
-my $start_read_call = qr/\b(?:cnc_start_rates_errno|cnc_motor_setting_errno|cnc_start_stopped)\s*\(\s*&\s*\z/;
+                                     cnc.c:cnc_set_motor_lock cnc_api.c:pulsedev_open
+                                     cnc.c:cnc_get_stop_requests));
+my $start_read_call = qr/\b(?:cnc_start_rates_errno|cnc_motor_setting_errno|cnc_start_stopped|cnc_start_requests)\s*\(\s*&\s*\z/;
 my $assign = qr/\s*(?:[-+*\/|&^]?=(?!=)|\+\+|--)/;
 
 # file => patterns the file (comments and strings blanked) must match once.

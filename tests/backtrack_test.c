@@ -409,7 +409,7 @@ static void test_reboot_stop(void)
  * disabled would power the 40 V rail, which only an enable does. */
 static void test_one_run_start_at_a_time(void)
 {
-  struct cnc_start s = { 0u, false };
+  struct cnc_start s = { 0u, false, 0u };
   unsigned int a = 0, b = 0;
 
   CHECK(cnc_start_claim(&s, STATE_IDLE, &a) == 0);
@@ -432,7 +432,7 @@ static void test_one_run_start_at_a_time(void)
  * not ordered, so its wrap changes nothing. */
 static void test_a_stop_refuses_the_start_in_flight(void)
 {
-  struct cnc_start s = { ~0u - 1u, false };
+  struct cnc_start s = { ~0u - 1u, false, 0u };
   unsigned int gen = 0;
 
   cnc_start_stop(&s);
@@ -442,6 +442,21 @@ static void test_a_stop_refuses_the_start_in_flight(void)
   cnc_start_stop(&s);
   CHECK(cnc_run_commit_errno(false, cnc_start_stopped(&s, gen), STATE_IDLE, false, false) == -EPERM);
   cnc_start_release(&s);
+}
+
+/* The count of stop requests (cnc/stop_requests): a stop request moves it
+ * and the stop generation; a driver stop moves the generation alone. The
+ * count wraps as an unsigned int does. */
+static void test_the_stop_request_count(void)
+{
+  struct cnc_start s = { 0u, false, ~0u };
+
+  cnc_start_stop(&s);
+  CHECK(s.generation == 1u && cnc_start_requests(&s) == ~0u);
+  cnc_start_stop_request(&s);
+  CHECK(s.generation == 2u && cnc_start_requests(&s) == 0u);
+  cnc_start_stop_request(&s);
+  CHECK(s.generation == 3u && cnc_start_requests(&s) == 1u);
 }
 
 /* A stepper fault refuses the commit when it is latched, when it is still
@@ -928,7 +943,7 @@ static void test_disable_rail_off(void)
  * lock takes 0 to 15 with the Y motors together. */
 static void test_motor_settings(void)
 {
-  struct cnc_start s = { 0u, false };
+  struct cnc_start s = { 0u, false, 0u };
   unsigned int g = 0;
 
   CHECK(cnc_motor_setting_errno(&s, STATE_IDLE) == 0);
@@ -1166,6 +1181,7 @@ int main(void)
   test_run_commit();
   test_one_run_start_at_a_time();
   test_a_stop_refuses_the_start_in_flight();
+  test_the_stop_request_count();
   test_a_fault_pending_or_on_its_line_refuses_the_commit();
   test_reboot_stop();
   test_failed_transfers_refuse_the_run_until_a_clear();

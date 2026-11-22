@@ -1031,7 +1031,7 @@ static void cnc_op_mutex_unlock(void *ctx)
 static void cnc_op_stop_request(void *ctx)
 {
   struct cnc *self = ctx;
-  cnc_start_stop(&self->start);
+  cnc_start_stop_request(&self->start);
 }
 
 static enum cnc_state cnc_op_state(void *ctx)
@@ -1488,6 +1488,18 @@ static void cnc_interlock_drive(struct cnc_interlock *il, int level)
 int cnc_get_laser_on_sampled(struct cnc *self)
 {
   return self->laser_on_sampled;
+}
+
+/* The count of stop requests (cnc_start_stop_request: stop, halt, disable
+ * and the dead-man close, in every state, taken or refused), read under
+ * status_lock: cnc/stop_requests. */
+unsigned int cnc_get_stop_requests(struct cnc *self)
+{
+  unsigned int n;
+  spin_lock_bh(&self->status_lock);
+  n = cnc_start_requests(&self->start);
+  spin_unlock_bh(&self->status_lock);
+  return n;
 }
 
 int cnc_get_laser_pgood_sampled(struct cnc *self)
