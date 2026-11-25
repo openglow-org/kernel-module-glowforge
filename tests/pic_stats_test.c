@@ -15,14 +15,15 @@
  * readers' lock, the means text and the snapshot's bytes, and its start
  * and stop. And the PIC's frames (src/pic_frame.h): every read frame's
  * value bytes zero, a single register's read with register 0 in the same
- * transfer, and the rule its reply is judged by, the sampler's own; the
- * phase an out-of-step PIC shows, and the output writes a transfer
- * carries. And the PIC's bus (src/pic_bus.h), against a faked PIC that
- * decodes the bytes it is sent: a transfer refused once the bus is closed
- * and its output writes taken before it goes out; the resync, in buffers
- * that held writes (in step, one and two bytes out, garbage, a write it
- * was part way through); a recovery that writes nothing to a PIC it did
- * not bring back. And what the sampler does about a run of failed reads
+ * transfer, the ID words taken and the rule a reply is judged by against
+ * the latched one, the sampler's own; the phase an out-of-step PIC shows,
+ * and the output writes a transfer carries. And the PIC's bus
+ * (src/pic_bus.h), against a faked PIC that decodes the bytes it is sent:
+ * a transfer refused once the bus is closed and its output writes taken
+ * before it goes out; the ID latched once; the resync, in buffers that
+ * held writes (in step, one and two bytes out, garbage, a write it was
+ * part way through, another firmware build's ID); a recovery that writes
+ * nothing to a PIC it did not bring back. And what the sampler does about a run of failed reads
  * (reported once a run, recovered at most once a second, the failed reads
  * readable), and the shutdown's order.
  *
@@ -41,6 +42,11 @@
 
 #include <stdio.h>
 #include <string.h>
+
+/* The PIC's ID word on the bench reference ("MS"), and another firmware
+ * build's, seen on a newer Basic. */
+#define PIC_ID_BENCH 0x4d53
+#define PIC_ID_NEWER 0x4dac
 
 static int failures = 0;
 
@@ -283,6 +289,8 @@ struct fake {
   long long read_cost;
   int read_ret;
   pic_value regs[PIC_NUM_REGISTERS];
+  /** The ID the sampler's id op answers: the latched one. */
+  pic_value id;
   int locked;
   int clock_locked;
   int alloc_fails;
@@ -327,6 +335,12 @@ static int f_read(void *ctx, pic_value *regs)
   f->clock += f->read_cost;
   memcpy(regs, f->regs, sizeof(f->regs));
   return f->read_ret;
+}
+
+static pic_value f_id(void *ctx)
+{
+  struct fake *f = ctx;
+  return f->id;
 }
 
 static void f_lock(void *ctx)
@@ -395,6 +409,7 @@ static void f_report(void *ctx, enum pic_sampler_report what, int pads, uint64_t
 static const struct pic_sampler_ops fake_ops = {
   .now = f_now,
   .read = f_read,
+  .id = f_id,
   .lock = f_lock,
   .unlock = f_unlock,
   .alloc_ring = f_alloc_ring,
@@ -417,7 +432,8 @@ static void fake_up(struct fake *f, struct pic_sampler_core *c)
   memset(c, 0, sizeof(*c));
   f->core = c;
   f->read_ret = (int)sizeof(f->regs);
-  f->regs[0] = PIC_MAGIC_NUMBER;
+  f->regs[0] = PIC_ID_BENCH;
+  f->id = PIC_ID_BENCH;
   for (r = 1; r < PIC_NUM_REGISTERS; r++) {
     f->regs[r] = (pic_value)(100 * r + 7);
   }
@@ -436,32 +452,47 @@ static void test_take(void)
   pic_value dead[PIC_NUM_REGISTERS];
 
   fake_up(&f, &c);
-  CHECK(pic_sampler_take(&c, 1000 * MS, f.read_ret, f.regs) == 0);
-  CHECK(pic_sampler_take(&c, 1020 * MS, f.read_ret, f.regs) == 0);
+  CHECK(pic_sampler_take(&c, 1000 * MS, f.read_ret, f.regs, f.id) == 0);
+  CHECK(pic_sampler_take(&c, 1020 * MS, f.read_ret, f.regs, f.id) == 0);
   /* every register, but no ID word: a dead PIC reads zeros, or all ones */
   memset(dead, 0, sizeof(dead));
-  CHECK(pic_sampler_take(&c, 1040 * MS, f.read_ret, dead) == -1);
+  CHECK(pic_sampler_take(&c, 1040 * MS, f.read_ret, dead, f.id) == -1);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(c.reads == 2 && c.errors == 1 && s.n_long == 0);
-  CHECK(c.read_ns == 1020 * MS && c.regs[0] == PIC_MAGIC_NUMBER);
+  CHECK(c.read_ns == 1020 * MS && c.regs[0] == PIC_ID_BENCH);
   memset(dead, 0xff, sizeof(dead));
-  CHECK(pic_sampler_take(&c, 1045 * MS, f.read_ret, dead) == -1);
+  CHECK(pic_sampler_take(&c, 1045 * MS, f.read_ret, dead, f.id) == -1);
   CHECK(c.reads == 2 && c.errors == 2 && c.read_ns == 1020 * MS);
   /* the ID word, but a short transfer */
-  CHECK(pic_sampler_take(&c, 1060 * MS, f.read_ret, f.regs) == 0);
-  CHECK(pic_sampler_take(&c, 1080 * MS, 20, f.regs) == -1);
+  CHECK(pic_sampler_take(&c, 1060 * MS, f.read_ret, f.regs, f.id) == 0);
+  CHECK(pic_sampler_take(&c, 1080 * MS, 20, f.regs, f.id) == -1);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(c.reads == 3 && c.errors == 3 && c.read_ns == 1060 * MS && s.n_long == 0);
 
   /* two periods (40 ms) after the last good read keeps the run; a
    * nanosecond more starts it over, holding only the new read */
-  CHECK(pic_sampler_take(&c, 1100 * MS, f.read_ret, f.regs) == 0);
-  CHECK(pic_sampler_take(&c, 1140 * MS, f.read_ret, f.regs) == 0);
+  CHECK(pic_sampler_take(&c, 1100 * MS, f.read_ret, f.regs, f.id) == 0);
+  CHECK(pic_sampler_take(&c, 1140 * MS, f.read_ret, f.regs, f.id) == 0);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(s.n_long == 2);
-  CHECK(pic_sampler_take(&c, 1180 * MS + 1, f.read_ret, f.regs) == 0);
+  CHECK(pic_sampler_take(&c, 1180 * MS + 1, f.read_ret, f.regs, f.id) == 0);
   pic_stats_summarize(&c.stats, 0, &s);
   CHECK(s.n_long == 1);
+
+  /* Another firmware build's machine, its ID latched: its own word counts
+   * and the bench reference's does not, the cycle judging by the word its
+   * id op answers; with no ID latched no read counts. */
+  fake_up(&f, &c);
+  f.id = PIC_ID_NEWER;
+  f.regs[0] = PIC_ID_NEWER;
+  f.clock = 1000 * MS;
+  CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
+  f.regs[0] = PIC_ID_BENCH;
+  f.clock += 20 * MS;
+  CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
+  CHECK(c.reads == 1 && c.errors == 1 && c.regs[0] == PIC_ID_NEWER);
+  f.regs[0] = PIC_ID_NEWER;
+  CHECK(pic_sampler_take(&c, 1040 * MS, f.read_ret, f.regs, 0) == -1);
 }
 
 /* Every frame that reads carries zero value bytes, over a buffer that held
@@ -508,21 +539,52 @@ static void test_single_read(void)
 {
   struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
 
-  rx[0].value = PIC_MAGIC_NUMBER;
+  rx[0].value = PIC_ID_BENCH;
   rx[1].value = 568;
-  CHECK(pic_single_read_result(rx, 0) == 568);
-  CHECK(pic_single_read_result(rx, -110) == -110);
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_BENCH) == 568);
+  CHECK(pic_single_read_result(rx, -110, PIC_ID_BENCH) == -110);
   rx[0].value = 0;
   rx[1].value = 0;
-  CHECK(pic_single_read_result(rx, 0) == -EIO);
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_BENCH) == -EIO);
   rx[0].value = 0xffff;
   rx[1].value = 0xffff;
-  CHECK(pic_single_read_result(rx, 0) == -EIO);
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_BENCH) == -EIO);
   /* out of step: plausible data in both words, no ID */
   rx[0].value = 0x5300;
   rx[1].value = 600;
-  CHECK(pic_single_read_result(rx, 0) == -EIO);
-  CHECK(pic_reply_counts(PIC_MAGIC_NUMBER) && !pic_reply_counts(0) && !pic_reply_counts(0xffff));
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_BENCH) == -EIO);
+  CHECK(pic_reply_counts(PIC_ID_BENCH, PIC_ID_BENCH) && !pic_reply_counts(0, PIC_ID_BENCH) &&
+        !pic_reply_counts(0xffff, PIC_ID_BENCH));
+
+  /* The reply counts only with the latched ID: another build's word does
+   * not, on either machine, and with none latched nothing counts. */
+  rx[0].value = PIC_ID_NEWER;
+  rx[1].value = 568;
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_NEWER) == 568);
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_BENCH) == -EIO);
+  rx[0].value = PIC_ID_BENCH;
+  CHECK(pic_single_read_result(rx, 0, PIC_ID_NEWER) == -EIO);
+  CHECK(pic_single_read_result(rx, 0, 0) == -EIO);
+  CHECK(!pic_reply_counts(0, 0));
+}
+
+/* The ID words the probe takes (src/pic_frame.h): the high byte 0x4d and
+ * a low byte other than 0x00 and 0x4d, the same in both reads, and the
+ * latched word once there is one. A PIC one byte out of step reads its
+ * low byte as the high byte over a zero filler byte (0x5300 on the bench
+ * reference), so a build whose low byte is 0x4d would read 0x4d00: refused. */
+static void test_id(void)
+{
+  CHECK(pic_id_acceptable(PIC_ID_BENCH) && pic_id_acceptable(PIC_ID_NEWER) && pic_id_acceptable(0x4d01));
+  CHECK(!pic_id_acceptable(0x4d00) && !pic_id_acceptable(0x4d4d));
+  CHECK(!pic_id_acceptable(0x5300) && !pic_id_acceptable(0x0000) && !pic_id_acceptable(0xffff));
+  CHECK(!pic_id_acceptable(0x4c53) && !pic_id_acceptable(0x4e53) && !pic_id_acceptable(0x534d));
+  CHECK(pic_frame_id_of(PIC_ID_NEWER, PIC_ID_NEWER, 0) == PIC_ID_NEWER);
+  CHECK(pic_frame_id_of(PIC_ID_BENCH, PIC_ID_BENCH, 0) == PIC_ID_BENCH);
+  CHECK(pic_frame_id_of(PIC_ID_BENCH, PIC_ID_NEWER, 0) == 0);
+  CHECK(pic_frame_id_of(0x4d00, 0x4d00, 0) == 0 && pic_frame_id_of(0x4d4d, 0x4d4d, 0) == 0);
+  CHECK(pic_frame_id_of(PIC_ID_NEWER, PIC_ID_NEWER, PIC_ID_NEWER) == PIC_ID_NEWER);
+  CHECK(pic_frame_id_of(PIC_ID_BENCH, PIC_ID_BENCH, PIC_ID_NEWER) == 0);
 }
 
 /* A read's time is the clock before its transfer, so a slow transfer never
@@ -624,7 +686,7 @@ static void test_snapshot(void)
   int laid_out = 1;
 
   snap.read_ns = 0x0102030405060708LL;
-  snap.regs[0] = PIC_MAGIC_NUMBER;
+  snap.regs[0] = PIC_ID_BENCH;
   for (i = 1; i < PIC_NUM_REGISTERS; i++) {
     snap.regs[i] = (pic_value)(0x1100 + i);
   }
@@ -675,9 +737,9 @@ static void test_start_stop(void)
 }
 
 /* The phase a read of nine zero bytes shows (src/pic_frame.h): where two
- * whole replies of the ID land, its low byte then its high byte, all four
- * bytes. Whatever the PIC sends while it takes a command, no other phase
- * shows. */
+ * whole replies of one ID word land, its low byte then its high byte, all
+ * four bytes, and the latched word once there is one. Whatever the PIC
+ * sends while it takes a command, no other phase shows. */
 static void test_phase(void)
 {
   static const uint8_t step0[9] = { 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d, 0x00, 0x53, 0x4d };
@@ -693,17 +755,40 @@ static void test_phase(void)
   static const uint8_t split[9] = { 0x00, 0x53, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00 };
   uint8_t flat[9];
 
-  CHECK(pic_frame_phase(step0) == 0);
-  CHECK(pic_frame_phase(step1) == 1);
-  CHECK(pic_frame_phase(step2) == 2);
-  CHECK(pic_frame_phase(lo_idle) == 0);
-  CHECK(pic_frame_phase(once) == -1);
-  CHECK(pic_frame_phase(hi2) == -1);
-  CHECK(pic_frame_phase(split) == -1);
+  CHECK(pic_frame_phase(step0, 0) == 0);
+  CHECK(pic_frame_phase(step1, 0) == 1);
+  CHECK(pic_frame_phase(step2, 0) == 2);
+  CHECK(pic_frame_phase(lo_idle, 0) == 0);
+  CHECK(pic_frame_phase(once, 0) == -1);
+  CHECK(pic_frame_phase(hi2, 0) == -1);
+  CHECK(pic_frame_phase(split, 0) == -1);
   memset(flat, 0, sizeof(flat));
-  CHECK(pic_frame_phase(flat) == -1);
+  CHECK(pic_frame_phase(flat, 0) == -1);
   memset(flat, 0xff, sizeof(flat));
-  CHECK(pic_frame_phase(flat) == -1);
+  CHECK(pic_frame_phase(flat, 0) == -1);
+  /* the bench reference's ID latched: the same phases */
+  CHECK(pic_frame_phase(step0, PIC_ID_BENCH) == 0 && pic_frame_phase(step1, PIC_ID_BENCH) == 1 &&
+        pic_frame_phase(step2, PIC_ID_BENCH) == 2);
+
+  /* Another firmware build's ID, 0x4dac: with none latched its phases
+   * show, in step and one and two bytes out; with the bench reference's
+   * latched none does, and with its own latched they do. */
+  {
+    static const uint8_t n0[9] = { 0x00, 0xac, 0x4d, 0x00, 0xac, 0x4d, 0x00, 0xac, 0x4d };
+    static const uint8_t n1[9] = { 0x4d, 0x00, 0xac, 0x4d, 0x00, 0xac, 0x4d, 0x00, 0xac };
+    static const uint8_t n2[9] = { 0xac, 0x4d, 0x00, 0xac, 0x4d, 0x00, 0xac, 0x4d, 0x00 };
+    /* two builds' words in one reply: no phase */
+    static const uint8_t mixed[9] = { 0x00, 0xac, 0x4d, 0x00, 0x53, 0x4d, 0x00, 0xac, 0x4d };
+    /* a build whose low byte were 0x4d: refused, so no two phases match */
+    static const uint8_t mm[9] = { 0x00, 0x4d, 0x4d, 0x00, 0x4d, 0x4d, 0x00, 0x4d, 0x4d };
+
+    CHECK(pic_frame_phase(n0, 0) == 0 && pic_frame_phase(n1, 0) == 1 && pic_frame_phase(n2, 0) == 2);
+    CHECK(pic_frame_phase(n0, PIC_ID_BENCH) == -1 && pic_frame_phase(n1, PIC_ID_BENCH) == -1 &&
+          pic_frame_phase(n2, PIC_ID_BENCH) == -1);
+    CHECK(pic_frame_phase(n1, PIC_ID_NEWER) == 1 && pic_frame_phase(step1, PIC_ID_NEWER) == -1);
+    CHECK(pic_frame_phase(mixed, 0) == -1);
+    CHECK(pic_frame_phase(mm, 0) == -1);
+  }
 }
 
 /* The outputs a transfer sent (src/pic_frame.h): every write frame to an
@@ -771,6 +856,8 @@ struct fake_pic {
   int writes;               /* writes the PIC carried out */
   int host_writes;          /* write commands it took from a byte it was sent */
   int nonzero;              /* bytes it was sent that were not zero */
+  pic_value regs0_confirm;  /* register 0 during every in-step ID read (a transfer of a
+                               single read's frames); 0: regs[0] throughout */
   struct pic_bus *bus;
   int locked;
   int closed_at_lock, closed_at_unlock;
@@ -869,6 +956,8 @@ static int fp_xfer(void *ctx, const void *tx, void *rx, size_t len)
   const uint8_t *t = tx;
   uint8_t *r = rx;
   size_t i;
+  pic_value reg0 = p->regs[0];
+  int confirm = p->regs0_confirm && len == PIC_SINGLE_READ_FRAMES * PIC_FRAME_BYTES;
 
   p->xfers++;
   fp_step(p, 'X');
@@ -882,11 +971,17 @@ static int fp_xfer(void *ctx, const void *tx, void *rx, size_t len)
   if (len == PIC_PHASE_READ_BYTES) {
     p->phase_reads++;
   }
+  if (confirm) {
+    p->regs[0] = p->regs0_confirm;
+  }
   for (i = 0; i < len; i++) {
     uint8_t out = fp_byte(p, t ? t[i] : 0);
     if (r) {
       r[i] = out;
     }
+  }
+  if (confirm) {
+    p->regs[0] = reg0;
   }
   return 0;
 }
@@ -960,7 +1055,7 @@ static void fp_up(struct fake_pic *p, struct pic_bus *b, int pend, uint8_t cmd)
   memset(p, 0, sizeof(*p));
   memset(b, 0, sizeof(*b));
   p->bus = b;
-  p->regs[0] = PIC_MAGIC_NUMBER;
+  p->regs[0] = PIC_ID_BENCH;
   for (r = 1; r < PIC_NUM_REGISTERS; r++) {
     p->regs[r] = (pic_value)(100 * r + 7);
   }
@@ -979,7 +1074,7 @@ static int fp_in_step(struct fake_pic *p)
   uint8_t tx[PIC_SINGLE_READ_FRAMES * PIC_FRAME_BYTES] = { 0 };
   uint8_t rx[PIC_SINGLE_READ_FRAMES * PIC_FRAME_BYTES];
 
-  return fp_xfer(p, tx, rx, sizeof(tx)) == 0 && pic_frame_id_twice(rx);
+  return fp_xfer(p, tx, rx, sizeof(tx)) == 0 && pic_frame_id_twice(rx, p->regs[0]) != 0;
 }
 
 /* Buffers as the driver hands them to a resync: the transfer buffer still
@@ -1030,6 +1125,15 @@ static void test_bus(void)
   memset(got, 0x5a, sizeof(got));
   pic_bus_outputs(&b, got);
   CHECK(!b.closed && pic_bus_resyncs(&b) == 0 && memcmp(got, probe, sizeof(got)) == 0);
+  CHECK(pic_bus_id(&b) == 0);
+
+  /* The ID latched once, from two frames that show one word: not from a
+   * word that is no ID or from frames that disagree, and a later word
+   * never replaces it. */
+  CHECK(pic_bus_id_latch(&b, 0x4d00, 0x4d00) == 0 && pic_bus_id(&b) == 0);
+  CHECK(pic_bus_id_latch(&b, PIC_ID_NEWER, PIC_ID_BENCH) == 0 && pic_bus_id(&b) == 0);
+  CHECK(pic_bus_id_latch(&b, PIC_ID_NEWER, PIC_ID_NEWER) == PIC_ID_NEWER);
+  CHECK(pic_bus_id_latch(&b, PIC_ID_BENCH, PIC_ID_BENCH) == PIC_ID_NEWER && pic_bus_id(&b) == PIC_ID_NEWER);
 
   pic_frame_verified_write(tx, PIC_REG_STEP_DAC_X, &x_run, 1);
   CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == 0 && p.xfers == 1);
@@ -1081,7 +1185,8 @@ static void test_bus(void)
  * completes with zero bytes: as zero after only its command, as its low
  * byte after that too. A PIC that shows no phase gets nothing but the
  * phase reads, two of them, and is refused; a phase with no ID after it is
- * refused, and so is an ID read whose first frame is garbage; a phase that
+ * refused, and so is one whose ID read shows another word, and an ID read
+ * whose first frame is garbage; a phase that
  * shows only on the second try is taken; padding on both tries is counted
  * whole. A transfer's error ends it at once, and a closed bus sends
  * nothing. */
@@ -1092,6 +1197,70 @@ static void test_resync(void)
 
   fp_up(&p, &b, 0, 0);
   CHECK(fp_resync(&p, &b) == 0 && p.sent == 15 && p.nonzero == 0 && p.host_writes == 0 && fp_in_step(&p));
+  CHECK(pic_bus_id(&b) == PIC_ID_BENCH);
+  /* Another firmware build's PIC (ID 0x4dac), none latched: in step, one
+   * and two bytes out, it is brought back and its word latched. */
+  {
+    static const struct { int pend; int pads; } at[] = { { 0, 0 }, { 2, 1 }, { 1, 2 } };
+    unsigned int k;
+
+    for (k = 0; k < sizeof(at) / sizeof(at[0]); k++) {
+      fp_up(&p, &b, at[k].pend, 0);
+      p.regs[0] = PIC_ID_NEWER;
+      CHECK(fp_resync(&p, &b) == at[k].pads && p.nonzero == 0 && fp_in_step(&p));
+      CHECK(pic_bus_id(&b) == PIC_ID_NEWER);
+    }
+  }
+  /* the bench reference's ID latched, the PIC answering another build's:
+   * no phase shows, nothing but the phase reads is sent, and the latched
+   * ID stays */
+  fp_up(&p, &b, 2, 0);
+  p.regs[0] = PIC_ID_NEWER;
+  b.id = PIC_ID_BENCH;
+  CHECK(fp_resync(&p, &b) == -ENODEV && p.phase_reads == 2 && p.sent == 18 && pic_bus_id(&b) == PIC_ID_BENCH);
+  /* its own ID latched, one byte out: brought back */
+  fp_up(&p, &b, 2, 0);
+  p.regs[0] = PIC_ID_NEWER;
+  b.id = PIC_ID_NEWER;
+  CHECK(fp_resync(&p, &b) == 1 && fp_in_step(&p) && pic_bus_id(&b) == PIC_ID_NEWER);
+  /* register 0 changes between the phase and the confirming read (the
+   * phase shows 0x4dac, the confirming read 0x4d53 in both frames): no try
+   * confirms, and nothing is latched, with none latched yet (the probe's
+   * resync) or with the phase's word latched */
+  fp_up(&p, &b, 0, 0);
+  p.regs[0] = PIC_ID_NEWER;
+  p.regs0_confirm = PIC_ID_BENCH;
+  CHECK(fp_resync(&p, &b) == -ENODEV && p.phase_reads == 2 && p.sent == 30 && pic_bus_id(&b) == 0);
+  fp_up(&p, &b, 0, 0);
+  p.regs[0] = PIC_ID_NEWER;
+  p.regs0_confirm = PIC_ID_BENCH;
+  b.id = PIC_ID_NEWER;
+  CHECK(fp_resync(&p, &b) == -ENODEV && p.phase_reads == 2 && p.sent == 30 && pic_bus_id(&b) == PIC_ID_NEWER);
+  /* The probe's order (pic.c): register 0 read in both frames of one
+   * transfer, the latch, and a recovery when the read showed no ID. A
+   * 0x4dac PIC in step is latched by the read; one byte out its read shows
+   * the low byte over the filler (0xac00), nothing is latched, and the
+   * resync brings it back and latches its word. */
+  {
+    struct pic_transaction tx[PIC_SINGLE_READ_FRAMES], rx[PIC_SINGLE_READ_FRAMES];
+    uint8_t ptx[PIC_PHASE_READ_BYTES], prx[PIC_PHASE_READ_BYTES];
+    int restored;
+
+    fp_up(&p, &b, 0, 0);
+    p.regs[0] = PIC_ID_NEWER;
+    pic_frame_single_read(tx, PIC_REG_DUMMY);
+    CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == 0);
+    CHECK(pic_bus_id_latch(&b, rx[0].value, rx[1].value) == PIC_ID_NEWER);
+
+    fp_up(&p, &b, 2, 0);
+    p.regs[0] = PIC_ID_NEWER;
+    pic_frame_single_read(tx, PIC_REG_DUMMY);
+    CHECK(pic_bus_transfer(&b, &fp_ops, &p, tx, rx, sizeof(tx)) == 0);
+    CHECK(rx[0].value == 0xac00 && pic_bus_id_latch(&b, rx[0].value, rx[1].value) == 0);
+    fp_buffers(ptx, prx);
+    CHECK(pic_bus_recover(&b, &fp_ops, &p, ptx, prx, &restored) >= 0 && fp_in_step(&p));
+    CHECK(pic_bus_id(&b) == PIC_ID_NEWER);
+  }
   fp_up(&p, &b, 2, REGISTER_READ_COMMAND(PIC_REG_LID_LED));
   CHECK(fp_resync(&p, &b) == 1 && p.nonzero == 0 && fp_in_step(&p) && p.writes == 0 && p.host_writes == 0);
   fp_up(&p, &b, 1, REGISTER_READ_COMMAND(PIC_REG_LID_LED));
@@ -1223,7 +1392,7 @@ static void test_recover(void)
   CHECK(pic_sampler_means_read(&c, &fake_ops, &f, &m) == -1);
   CHECK(pic_sampler_errors_read(&c, &fake_ops, &f) == 125);
 
-  f.regs[0] = PIC_MAGIC_NUMBER;
+  f.regs[0] = PIC_ID_BENCH;
   for (i = 0; i < 25; i++) {                  /* 3500 ms to 3980 ms */
     CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
     f.clock += 20 * MS;
@@ -1259,7 +1428,7 @@ static void test_recover(void)
   f.resync_ret = 0;
   CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
   CHECK(f.rep[PIC_REPORT_RESYNCED] == 1 && f.last_pads == 0 && f.rep[PIC_REPORT_RESYNC_FAILED] == 0);
-  f.regs[0] = PIC_MAGIC_NUMBER;
+  f.regs[0] = PIC_ID_BENCH;
   for (i = 0; i < 100; i++) {
     f.clock += 20 * MS;
     CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
@@ -1272,7 +1441,7 @@ static void test_recover(void)
   f.resync_ret = 1;
   CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == -1);
   CHECK(f.n_resync == 1 && f.rep[PIC_REPORT_RESYNCED] == 1 && f.last_pads == 1 && f.last_failed == 1);
-  f.regs[0] = PIC_MAGIC_NUMBER;
+  f.regs[0] = PIC_ID_BENCH;
   for (i = 0; i < 100; i++) {
     f.clock += 20 * MS;
     CHECK(pic_sampler_cycle(&c, &fake_ops, &f) == 0);
@@ -1323,6 +1492,7 @@ int main(void)
   test_take();
   test_frames();
   test_single_read();
+  test_id();
   test_cycle();
   test_tick();
   test_readers();

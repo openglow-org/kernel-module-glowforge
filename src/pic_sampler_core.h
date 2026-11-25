@@ -125,6 +125,9 @@ struct pic_sampler_ops {
   /** Every register in one transfer into @regs: the bytes read, or a
    *  negative errno. */
   int (*read)(void *ctx, pic_value *regs);
+  /** The PIC's latched ID word (pic_bus_id, under the PIC's lock; 0: none
+   *  latched). */
+  pic_value (*id)(void *ctx);
   /** The sampler's lock, which the thread and the readers take. */
   void (*lock)(void *ctx);
   void (*unlock)(void *ctx);
@@ -148,19 +151,19 @@ struct pic_sampler_ops {
 };
 
 /** One read, under the lock: @ret is its transfer's result, @start_ns the
- *  time it started. A read counts only with every register in it and the
- *  PIC's ID word in register 0 (pic_reply_counts, the rule a single
- *  register's read is judged by as well). Any other read counts as an
- *  error and empties the windows, and leaves the newest good read as it
- *  was. Returns 0 for a read that counts, -1 for an error. */
+ *  time it started, @id the PIC's latched ID. A read counts only with every
+ *  register in it and that ID word in register 0 (pic_reply_counts, the
+ *  rule a single register's read is judged by as well). Any other read
+ *  counts as an error and empties the windows, and leaves the newest good
+ *  read as it was. Returns 0 for a read that counts, -1 for an error. */
 static inline int pic_sampler_take(struct pic_sampler_core *c, long long start_ns, int ret,
-                                   const pic_value *regs)
+                                   const pic_value *regs, pic_value id)
 {
   uint16_t values[PIC_SAMPLER_CHANNELS];
   unsigned int i;
 
   if (ret != (int)(PIC_NUM_REGISTERS * sizeof(pic_value)) ||
-      !pic_reply_counts(regs[PIC_REG_DUMMY - PIC_FIRST_REGISTER])) {
+      !pic_reply_counts(regs[PIC_REG_DUMMY - PIC_FIRST_REGISTER], id)) {
     c->errors++;
     pic_stats_clear(&c->stats);
     return -1;
@@ -203,10 +206,11 @@ static inline int pic_sampler_cycle(struct pic_sampler_core *c, const struct pic
    * least as old as it is, never newer. */
   long long start_ns = o->now(ctx);
   int ret = o->read(ctx, regs);
+  pic_value id = o->id(ctx);
   int pads;
 
   o->lock(ctx);
-  ret = pic_sampler_take(c, start_ns, ret, regs);
+  ret = pic_sampler_take(c, start_ns, ret, regs, id);
   o->unlock(ctx);
   if (ret == 0 && !c->failing) {
     return 0;

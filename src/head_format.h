@@ -5,8 +5,9 @@
  * The text of the head's read-only attributes. A failed read is returned
  * as its errno, never printed: these registers include the beam detector
  * and the accelerometer's flag, where a failed read must never look like
- * a reading. And the text the safe attribute takes: only a 1; and the
- * writes refused once the head's shutdown has run.
+ * a reading. And the text the safe attribute takes: only a 1; the writes
+ * refused once the head's shutdown has run; and the head's identity
+ * (head_id_check).
  *
  * Free of kernel dependencies so it builds and is tested on the host.
  *
@@ -86,6 +87,28 @@ static inline int head_safe_asked(const char *buf, size_t count)
 static inline int head_write_refused(int shut_down, int guarded)
 {
   return shut_down && guarded ? -ESHUTDOWN : 0;
+}
+
+/** The low byte of every laser head's ID word (register 0). */
+#define HEAD_ID_LOW_BYTE 0x4c
+/** The first head generation (the ID word's high byte) the driver takes:
+ *  from it on the lens's step mode is the head's register 0x06 bit 3
+ *  (z_mode), which every lens move writes first. A head of generation 0 or
+ *  1 has a fixed step mode, and the lens moves made in full steps would
+ *  travel half as far as they count. */
+#define HEAD_MIN_GENERATION 2
+
+/** The head's identity from its ID word @id: 0 for a laser head of
+ *  HEAD_MIN_GENERATION or later; -ENODEV for a word whose low byte is not
+ *  HEAD_ID_LOW_BYTE (no laser head); -EOPNOTSUPP for a laser head of an
+ *  earlier generation. Its generation goes to *@generation either way. */
+static inline int head_id_check(int id, unsigned int *generation)
+{
+  *generation = ((unsigned int)id >> 8) & 0xff;
+  if (id < 0 || id > 0xffff || (id & 0xff) != HEAD_ID_LOW_BYTE) {
+    return -ENODEV;
+  }
+  return *generation < HEAD_MIN_GENERATION ? -EOPNOTSUPP : 0;
 }
 
 #endif

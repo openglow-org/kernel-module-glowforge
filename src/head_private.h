@@ -29,8 +29,6 @@
 #include "notifiers.h"
 #include "uapi/glowforge.h"
 
-#define HEAD_MAGIC_NUMBER 0x044c
-
 #define HEAD_REG_ID 0x00
 #define HEAD_REG_VER_1 0xc9
 #define HEAD_REG_VER_2 0x89

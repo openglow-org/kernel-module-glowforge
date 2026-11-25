@@ -132,11 +132,6 @@
 #define ATTR_HEAD_SAFE            safe
 
 /**
- * Expected value of PIC register 0.
- */
-#define PIC_MAGIC_NUMBER  0x4d53
-
-/**
  * Driver states.
  * Uses an X-macro that must be defined before use.
  */

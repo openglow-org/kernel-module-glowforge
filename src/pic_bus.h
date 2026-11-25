@@ -20,6 +20,10 @@
  *   the buffer it is handed, whatever that buffer held; a zero byte is a
  *   read of register 0 in any phase. The phase read, the padding, then the
  *   ID in step; every transfer goes through pic_bus_transfer.
+ * - The ID (pic_bus_id): the PIC's ID word, latched once, by the probe's
+ *   own read (pic_bus_id_latch) or, when that read is out of step, by the
+ *   resync that brings the PIC back; every later reply and resync counts
+ *   only with that word (pic_frame.h).
  * - Recovery (pic_bus_recover): under one hold of the lock, the resync and
  *   then, only once the ID reads, every output written again; a PIC still
  *   out of step gets no write. A resync that sent padding is counted.
@@ -59,6 +63,9 @@ struct pic_bus {
   pic_value outputs[PIC_NUM_OUTPUT_REGISTERS];
   /** Resyncs that brought the PIC back in step with padding bytes. */
   unsigned int resyncs;
+  /** The PIC's ID word, latched once (pic_bus_id_latch, pic_resync); 0
+   *  until then, when no reply counts. */
+  pic_value id;
 };
 
 /** The kernel's side; ctx is the caller's own. */
@@ -101,6 +108,24 @@ static inline void pic_bus_outputs(const struct pic_bus *b, pic_value *values)
 static inline unsigned int pic_bus_resyncs(const struct pic_bus *b)
 {
   return b->resyncs;
+}
+
+/** Under the lock: the latched ID word (0: none yet). */
+static inline pic_value pic_bus_id(const struct pic_bus *b)
+{
+  return b->id;
+}
+
+/** Under the lock: the probe's read of register 0 in two frames, @first
+ *  and @second, latches their word as the PIC's ID when they show one
+ *  (pic_frame_id_of, no ID latched). Only once: an ID already latched
+ *  stays. Returns the ID latched, 0 when there is none. */
+static inline pic_value pic_bus_id_latch(struct pic_bus *b, pic_value first, pic_value second)
+{
+  if (b->id == 0) {
+    b->id = pic_frame_id_of(first, second, 0);
+  }
+  return b->id;
 }
 
 /** One transfer, under the lock: -ESHUTDOWN once @b is closed, with
@@ -147,17 +172,21 @@ static inline int pic_bus_close(struct pic_bus *b, const struct pic_bus_ops *o, 
  *  already taken. A try reads PIC_PHASE_READ_BYTES zero bytes for the phase
  *  (pic_frame_phase), sends as many zero bytes as the phase, which
  *  complete the PIC's transaction, and then reads register 0 twice in step
- *  (pic_frame_single_read(PIC_REG_DUMMY)); both frames must read the ID. A
- *  reply that shows no phase sends nothing more. Two tries cover a PIC one
- *  or two bytes out of step. The replies go to @rx (at least
- *  PIC_PHASE_READ_BYTES). Returns the padding bytes sent over every try
- *  (0: it was in step), -ENODEV after PIC_RESYNC_TRIES tries without the
- *  ID, or a transfer's error at once (-ESHUTDOWN on a closed bus). */
+ *  (pic_frame_single_read(PIC_REG_DUMMY)); both frames must read the ID
+ *  (pic_frame_id_twice): the latched one, or with none latched yet (the
+ *  probe's read was out of step) the word the phase showed, which this
+ *  latches. The phase too shows only with the latched ID. A reply that shows no
+ *  phase sends nothing more. Two tries cover a PIC one or two bytes out of
+ *  step. The replies go to @rx (at least PIC_PHASE_READ_BYTES). Returns the
+ *  padding bytes sent over every try (0: it was in step), -ENODEV after
+ *  PIC_RESYNC_TRIES tries without the ID, or a transfer's error at once
+ *  (-ESHUTDOWN on a closed bus). */
 static inline int pic_resync(struct pic_bus *b, const struct pic_bus_ops *o, void *ctx,
                              uint8_t *tx, uint8_t *rx)
 {
   int pads = 0;
   int t, s, ret;
+  pic_value id;
 
   for (t = 0; t < PIC_RESYNC_TRIES; t++) {
     memset(tx, 0, PIC_PHASE_READ_BYTES);
@@ -165,10 +194,12 @@ static inline int pic_resync(struct pic_bus *b, const struct pic_bus_ops *o, voi
     if (ret) {
       return ret;
     }
-    s = pic_frame_phase(rx);
+    s = pic_frame_phase(rx, b->id);
     if (s < 0) {
       continue;
     }
+    /* the word the phase showed: the confirming read must show it too */
+    id = (pic_value)(rx[s + 1] | rx[s + 2] << 8);
     if (s > 0) {
       ret = pic_bus_transfer(b, o, ctx, tx, rx, (size_t)s);
       if (ret) {
@@ -181,7 +212,8 @@ static inline int pic_resync(struct pic_bus *b, const struct pic_bus_ops *o, voi
     if (ret) {
       return ret;
     }
-    if (pic_frame_id_twice(rx)) {
+    if (pic_frame_id_twice(rx, id)) {
+      b->id = id;
       return pads;
     }
   }

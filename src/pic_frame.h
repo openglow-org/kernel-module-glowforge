@@ -13,11 +13,15 @@
  *   value bytes; out of step by a byte or two it takes one of them as its
  *   next command, and a zero byte is then a read of register 0, never a
  *   write.
- * - A reply counts only with the PIC's ID word where register 0 was read:
- *   the bus master never errors on a dead or reset PIC, it reads all zeros
- *   or all ones. A single register is therefore read with register 0 in
- *   the same transfer (pic_frame_single_read), and the sampler's read of
- *   every register is judged by the same rule (pic_reply_counts).
+ * - The PIC's ID word, register 0, is a constant of its firmware build:
+ *   the high byte is 'M' (0x4d) in every build, the low byte the build's
+ *   own (pic_id_acceptable). The probe latches the word it reads, in step
+ *   and the same in two frames (pic_frame_id_of), and from then on a
+ *   reply counts only with that word where register 0 was read: the bus
+ *   master never errors on a dead or reset PIC, it reads all zeros or all
+ *   ones. A single register is therefore read with register 0 in the same
+ *   transfer (pic_frame_single_read), and the sampler's read of every
+ *   register is judged by the same rule (pic_reply_counts).
  * - The PIC frames by counting bytes, not by chip select, and keeps its
  *   power across a warm reboot of the SoC, so a transfer the reset cuts
  *   leaves it out of step: it takes a later byte of every frame as its
@@ -116,22 +120,51 @@ static inline void pic_frame_verified_write(struct pic_transaction *tx, enum pic
   pic_frame_read_range(&tx[n], first, n);
 }
 
-/** Whether a reply counts: @id_word is what register 0 read. */
-static inline int pic_reply_counts(pic_value id_word)
+/** The ID word's high byte in every firmware build: 'M'. */
+#define PIC_ID_HIGH_BYTE 0x4d
+
+/** Whether @w can be a PIC's ID word: the high byte PIC_ID_HIGH_BYTE, and
+ *  a low byte that is neither 0x00 nor PIC_ID_HIGH_BYTE. A PIC one byte out
+ *  of step answers a read of register 0 with the filler byte (0x00) where
+ *  the low byte belongs and the low byte where the high byte belongs, so a
+ *  low byte of 0x00 would let a build whose low byte is 0x4d pass out of
+ *  step; and a low byte of 0x4d would let the phase search
+ *  (pic_frame_phase) match two phases. */
+static inline int pic_id_acceptable(pic_value w)
 {
-  return id_word == PIC_MAGIC_NUMBER;
+  const unsigned int lo = w & 0xff;
+
+  return (w >> 8) == PIC_ID_HIGH_BYTE && lo != 0x00 && lo != PIC_ID_HIGH_BYTE;
+}
+
+/** The ID word two reads of register 0 show, @a and @b: the word when both
+ *  are the same acceptable word (pic_id_acceptable) and, once an ID is
+ *  latched (@id not 0), that word; else 0. */
+static inline pic_value pic_frame_id_of(pic_value a, pic_value b, pic_value id)
+{
+  if (a != b || !pic_id_acceptable(a) || (id != 0 && a != id)) {
+    return 0;
+  }
+  return a;
+}
+
+/** Whether a reply counts: @id_word is what register 0 read, @id the ID the
+ *  probe latched (0: none yet, and no reply counts). */
+static inline int pic_reply_counts(pic_value id_word, pic_value id)
+{
+  return id != 0 && id_word == id;
 }
 
 /** A single register's read as its caller gets it, from the reply @rx to
- *  pic_frame_single_read's frames and the transfer's result @status: the
- *  transfer's error as it is, -EIO when register 0 did not read the PIC's
- *  ID, else the register's value. */
-static inline int pic_single_read_result(const struct pic_transaction *rx, int status)
+ *  pic_frame_single_read's frames, the transfer's result @status and the
+ *  latched ID @id: the transfer's error as it is, -EIO when register 0 did
+ *  not read that ID, else the register's value. */
+static inline int pic_single_read_result(const struct pic_transaction *rx, int status, pic_value id)
 {
   if (status != 0) {
     return status;
   }
-  if (!pic_reply_counts(rx[0].value)) {
+  if (!pic_reply_counts(rx[0].value, id)) {
     return -EIO;
   }
   return rx[1].value;
@@ -149,29 +182,29 @@ static inline int pic_single_read_result(const struct pic_transaction *rx, int s
  *  when it takes that byte as its command; -1 when no phase shows. Each
  *  zero byte it takes as a command reads register 0, whose reply, the ID
  *  word's low byte then its high byte, comes back on the next two bytes,
- *  so a phase shows only where two whole replies of the ID land. Two
- *  phases cannot both show: each would need one byte to be both halves. */
-static inline int pic_frame_phase(const uint8_t *rx)
+ *  so a phase shows only where two whole replies of one ID land
+ *  (pic_frame_id_of: an acceptable word, and the latched @id once there is
+ *  one). Two phases cannot both show: the high byte is never a low byte
+ *  (pic_id_acceptable), and each would need one byte to be both. */
+static inline int pic_frame_phase(const uint8_t *rx, pic_value id)
 {
-  const uint8_t lo = PIC_MAGIC_NUMBER & 0xff;
-  const uint8_t hi = PIC_MAGIC_NUMBER >> 8;
   int s;
 
   for (s = 0; s < PIC_FRAME_BYTES; s++) {
-    if (rx[s + 1] == lo && rx[s + 2] == hi &&
-        rx[s + 1 + PIC_FRAME_BYTES] == lo && rx[s + 2 + PIC_FRAME_BYTES] == hi) {
+    if (pic_frame_id_of((pic_value)(rx[s + 1] | rx[s + 2] << 8),
+                        (pic_value)(rx[s + 1 + PIC_FRAME_BYTES] | rx[s + 2 + PIC_FRAME_BYTES] << 8), id)) {
       return s;
     }
   }
   return -1;
 }
 
-/** Whether both frames of @rx, a reply to the zero bytes of
- *  pic_frame_single_read(PIC_REG_DUMMY), read the PIC's ID, as bytes. */
-static inline int pic_frame_id_twice(const uint8_t *rx)
+/** The ID word both frames of @rx, a reply to the zero bytes of
+ *  pic_frame_single_read(PIC_REG_DUMMY), read, as bytes (pic_frame_id_of
+ *  with the latched @id); 0 when they do not. */
+static inline pic_value pic_frame_id_twice(const uint8_t *rx, pic_value id)
 {
-  return pic_reply_counts((pic_value)(rx[1] | rx[2] << 8)) &&
-         pic_reply_counts((pic_value)(rx[4] | rx[5] << 8));
+  return pic_frame_id_of((pic_value)(rx[1] | rx[2] << 8), (pic_value)(rx[4] | rx[5] << 8), id);
 }
 
 /** The output registers' values @tx (@len bytes, whole frames) sent: every

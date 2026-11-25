@@ -111,6 +111,7 @@ int pic_write_register_range(struct spi_device *spi, enum pic_register first_reg
 int pic_copy_last_read_data(struct spi_device *spi, void *buf);
 int pic_write_data(struct spi_device *spi, const void *buf, size_t count);
 int pic_recover(struct spi_device *spi);
+pic_value pic_id(struct spi_device *spi);
 int pic_restore_outputs(struct spi_device *spi);
 
 /* defined in pic_leds.c */

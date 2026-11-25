@@ -279,10 +279,20 @@ int head_probe(struct i2c_client *client)
     ret = head_id;
     goto failed_head_init;
   }
-  if (head_id != HEAD_MAGIC_NUMBER) {
-    dev_err(&client->dev, "head not detected (id 0x%04x)\n", head_id);
-    ret = -ENODEV;
-    goto failed_head_init;
+  {
+    unsigned int generation;
+
+    ret = head_id_check(head_id, &generation);
+    if (ret == -EOPNOTSUPP) {
+      dev_err(&client->dev, "head generation %u is not supported (id 0x%04x)\n", generation, head_id);
+      ret = -ENODEV;
+      goto failed_head_init;
+    }
+    if (ret) {
+      dev_err(&client->dev, "head not detected (id 0x%04x)\n", head_id);
+      goto failed_head_init;
+    }
+    dev_info(&client->dev, "head connected: id 0x%04x, generation %u\n", head_id, generation);
   }
 
   /* Whatever the last boot left on (the head keeps its registers across a

@@ -8,7 +8,9 @@
  * read as five four-digit hex words, and the first failed read ends them,
  * with no partial line and no read after it. The safe attribute takes a 1
  * and refuses anything else. Once the head's shutdown has run, an emitter or
- * lens write is refused with -ESHUTDOWN and any other write is taken. And
+ * lens write is refused with -ESHUTDOWN and any other write is taken. The
+ * head's identity: a laser head of generation 2 or later is taken, an
+ * earlier one refused as unsupported, any other ID word refused. And
  * the head's safe state and shutdown (src/head_safe.h), over the driver's
  * recorded steps: every step in one hold of the lock; at the shutdown the
  * mark first, so a writer waiting at any step is refused; every step tried
@@ -89,6 +91,28 @@ static void test_write_refused(void)
   CHECK(head_write_refused(1, 0) == 0);
   CHECK(head_write_refused(0, 1) == 0);
   CHECK(head_write_refused(0, 0) == 0);
+}
+
+/* The head's identity: a laser head (low byte 0x4c) of generation 2 or
+ * later is taken, its generation the high byte; one of generation 0 or 1
+ * is a laser head refused as unsupported; any other word, or a failed
+ * read, is no laser head. */
+static void test_id_check(void)
+{
+  unsigned int gen = 99;
+
+  CHECK(head_id_check(0x044c, &gen) == 0 && gen == 4);
+  CHECK(head_id_check(0x034c, &gen) == 0 && gen == 3);
+  CHECK(head_id_check(0x104c, &gen) == 0 && gen == 0x10);
+  CHECK(head_id_check(0x024c, &gen) == 0 && gen == 2);
+  CHECK(head_id_check(0x014c, &gen) == -EOPNOTSUPP && gen == 1);
+  CHECK(head_id_check(0x004c, &gen) == -EOPNOTSUPP && gen == 0);
+  CHECK(head_id_check(0x0453, &gen) == -ENODEV);
+  CHECK(head_id_check(0x4c04, &gen) == -ENODEV);
+  CHECK(head_id_check(0xffff, &gen) == -ENODEV && head_id_check(0, &gen) == -ENODEV);
+  CHECK(head_id_check(-EIO, &gen) == -ENODEV);
+  /* outside a word, though the low byte is a laser head's */
+  CHECK(head_id_check(-180, &gen) == -ENODEV && head_id_check(0x1044c, &gen) == -ENODEV);
 }
 
 /* The driver's steps, recorded: the lock '(' and ')', the log 'S', the
@@ -222,6 +246,7 @@ int main(void)
   test_latch();
   test_safe_asked();
   test_write_refused();
+  test_id_check();
   test_safe_sequences();
   static const int regs[HEAD_BEAM_COEFFS] = { 0x22, 0x24, 0x26, 0x28, 0x2a };
   struct fake_head h = { -1, 0 };

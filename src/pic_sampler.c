@@ -80,6 +80,11 @@ static int pic_sampler_op_read(void *ctx, pic_value *regs)
   return pic_read_register_range(ctx, PIC_FIRST_REGISTER, PIC_LAST_REGISTER, (char *)regs);
 }
 
+static pic_value pic_sampler_op_id(void *ctx)
+{
+  return pic_id(ctx);
+}
+
 static void pic_sampler_op_lock(void *ctx)
 {
   spin_lock(&pic_sampler_of(ctx)->lock);
@@ -157,6 +162,7 @@ static void pic_sampler_op_report(void *ctx, enum pic_sampler_report what, int p
 static const struct pic_sampler_ops pic_sampler_ops = {
   .now = pic_sampler_op_now,
   .read = pic_sampler_op_read,
+  .id = pic_sampler_op_id,
   .lock = pic_sampler_op_lock,
   .unlock = pic_sampler_op_unlock,
   .alloc_ring = pic_sampler_op_alloc_ring,

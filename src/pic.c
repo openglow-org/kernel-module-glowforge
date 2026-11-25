@@ -132,10 +132,11 @@ static const struct pic_transaction initial_values[] = {
 
 
 /* A single register's read, with register 0 read in the same transfer
- * (pic_frame_single_read): the reply's frames into @rx, and the transfer's
+ * (pic_frame_single_read): the reply's frames into @rx, the latched ID
+ * into *@id (pic_bus_id, in the same hold of the lock), and the transfer's
  * result. */
 static int pic_read_frames(struct spi_device *spi, enum pic_register reg,
-                           struct pic_transaction rx[PIC_SINGLE_READ_FRAMES])
+                           struct pic_transaction rx[PIC_SINGLE_READ_FRAMES], pic_value *id)
 {
   struct pic *self = spi_get_drvdata(spi);
   const size_t len = PIC_SINGLE_READ_FRAMES * sizeof(struct pic_transaction);
@@ -145,19 +146,34 @@ static int pic_read_frames(struct spi_device *spi, enum pic_register reg,
   pic_frame_single_read(self->txbuf, reg);
   status = pic_transfer(self, spi, self->txbuf, self->rxbuf, len);
   memcpy(rx, self->rxbuf, len);
+  *id = pic_bus_id(&self->bus);
   mutex_unlock(&self->lock);
   return status;
 }
 
 
 /* The register's value, or a negative errno: -EIO when register 0 did not
- * read the PIC's ID, which is how a dead or reset PIC answers. */
+ * read the PIC's latched ID, which is how a dead or reset PIC answers. */
 int pic_read_one_register(struct spi_device *spi, enum pic_register reg)
 {
   struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
-  int status = pic_read_frames(spi, reg, rx);
+  pic_value id;
+  int status = pic_read_frames(spi, reg, rx, &id);
 
-  return pic_single_read_result(rx, status);
+  return pic_single_read_result(rx, status, id);
+}
+
+
+/* The PIC's latched ID word (0: none latched). */
+pic_value pic_id(struct spi_device *spi)
+{
+  struct pic *self = spi_get_drvdata(spi);
+  pic_value id;
+
+  mutex_lock(&self->lock);
+  id = pic_bus_id(&self->bus);
+  mutex_unlock(&self->lock);
+  return id;
 }
 
 
@@ -454,23 +470,31 @@ int pic_probe(struct spi_device *spi)
   spi_set_drvdata(spi, self);
   pic_sampler_init(spi);
 
-  /* Detect the device: register 0 must read the PIC's ID. The frames are
-   * read here, not through pic_read_one_register, so a wrong ID word is
-   * named in the log: the single read answers only -EIO for it. A PIC that
-   * keeps its power across a warm reboot can be out of step from a transfer
-   * the reset cut; without the ID the PIC is resynchronized (pic_recover),
-   * and only a PIC that does not come back fails the probe. */
+  /* Detect the device: register 0, read in both frames of one transfer,
+   * must show the PIC's ID word (pic_frame_id_of: the high byte 0x4d, the
+   * low byte its firmware build's), which is latched here
+   * (pic_bus_id_latch): from then on a reply counts only with that word.
+   * The frames are read here, not through pic_read_one_register, so a
+   * word that is not an ID is named in the log. A PIC that keeps its power
+   * across a warm reboot can be out of step from a transfer the reset cut;
+   * without the ID the PIC is resynchronized (pic_recover), which latches
+   * the word it brings back in step, and only a PIC that does not come
+   * back fails the probe. */
   {
     struct pic_transaction rx[PIC_SINGLE_READ_FRAMES];
+    pic_value id;
 
-    ret = pic_read_frames(spi, PIC_REG_DUMMY, rx);
+    ret = pic_read_frames(spi, PIC_REG_DUMMY, rx, &id);
     if (ret < 0) {
       dev_err(&spi->dev, "failed to communicate with device, error %d", ret);
       goto failed_pic_detect;
     }
-    if (!pic_reply_counts(rx[0].value)) {
-      dev_warn(&spi->dev, "no ID: returned %04hx (then %04hx), expected %04hx; resynchronizing",
-               rx[0].value, rx[1].value, PIC_MAGIC_NUMBER);
+    mutex_lock(&self->lock);
+    id = pic_bus_id_latch(&self->bus, rx[0].value, rx[1].value);
+    mutex_unlock(&self->lock);
+    if (!id) {
+      dev_warn(&spi->dev, "no ID: returned %04hx then %04hx; resynchronizing",
+               rx[0].value, rx[1].value);
       ret = pic_recover(spi);
       if (ret < 0) {
         dev_err(&spi->dev, "failed to detect device: no ID after a resync (%d)", ret);
@@ -479,7 +503,7 @@ int pic_probe(struct spi_device *spi)
       }
       dev_warn(&spi->dev, "back in step after %d padding byte(s)", ret);
     }
-    dev_dbg(&spi->dev, "found device, ID=%04hx", PIC_MAGIC_NUMBER);
+    dev_info(&spi->dev, "found device, ID=%04hx", pic_id(spi));
   }
 
   /* Register the LED devices */
