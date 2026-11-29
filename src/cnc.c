@@ -498,6 +498,19 @@ static void _cnc_ramp_start(struct cnc *self)
 
 
 /**
+ * Notes that a ramp ended now (cnc/ramp_age_ms): a clock read and nothing
+ * else. Called at both of a ramp's ends, the ramp stop and the
+ * acceleration reaching the step frequency (teardown_lint counts the two
+ * calls), with status_lock held or in the ramp timer's softirq.
+ */
+static void _cnc_ramp_note_end(struct cnc *self)
+{
+  self->ramp_end = ktime_get();
+  self->ramp_ended = true;
+}
+
+
+/**
  * Stops a controlled acceleration/deceleration. Called by _driver_stop
  * alone, with status_lock held or in a softirq, so the ramp timer is not
  * canceled here: its callback finds neither flag set and ends itself
@@ -505,6 +518,11 @@ static void _cnc_ramp_start(struct cnc *self)
  */
 static void _cnc_ramp_stop(struct cnc *self)
 {
+  /* A ramp ends here when the stop finds one under way: the deceleration's
+   * stop at the floor, or a stop or a fault that cuts a ramp short. */
+  if (self->status.decelerating || self->status.accelerating) {
+    _cnc_ramp_note_end(self);
+  }
   self->status.decelerating = false;
   self->status.accelerating = false;
 }
@@ -601,6 +619,7 @@ static enum hrtimer_restart ramp_update_tasklet_fn(struct hrtimer *timer)
       epit_set_hz(self->epit, self->step_freq); /* restore full step freq */
       self->status.accelerating = false;
       self->status.decelerating = false;
+      _cnc_ramp_note_end(self);
       return HRTIMER_NORESTART;
     }
   }
@@ -1500,6 +1519,22 @@ unsigned int cnc_get_stop_requests(struct cnc *self)
   n = cnc_start_requests(&self->start);
   spin_unlock_bh(&self->status_lock);
   return n;
+}
+
+
+/* How long ago the last controlled ramp ended (cnc_ramp_age_ms). The ramp
+ * timer writes its flags and the end in a softirq, which the lock's
+ * bottom-half exclusion keeps out of this read. */
+u32 cnc_get_ramp_age_ms(struct cnc *self)
+{
+  bool in_progress, ended;
+  ktime_t end;
+  spin_lock_bh(&self->status_lock);
+  in_progress = self->status.accelerating || self->status.decelerating;
+  ended = self->ramp_ended;
+  end = self->ramp_end;
+  spin_unlock_bh(&self->status_lock);
+  return cnc_ramp_age_ms(in_progress, ended, ended ? ktime_ms_delta(ktime_get(), end) : 0);
 }
 
 int cnc_get_laser_pgood_sampled(struct cnc *self)

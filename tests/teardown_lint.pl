@@ -416,10 +416,27 @@ my %hook_body = (
     cnc_start_stop \( &self->start \) ; \}#),
     "the stop at once: the engine stopped, the pin set its rule picks, the state asked for, the stop generation moved"],
   # What the stop at once calls between the engine's stop and the pin set:
-  # the ramp's flags cleared, and nothing else (no cancel that could wait,
-  # no console line ahead of FIRE's park).
-  'cnc.c:_cnc_ramp_stop' => [rx(q#self->status.decelerating = false ;
-    self->status.accelerating = false ; \}#), "the ramp stopped by its flags alone"],
+  # the ramp's end noted when one was under way (a clock read) and its
+  # flags cleared, and nothing else (no cancel that could wait, no console
+  # line ahead of FIRE's park).
+  'cnc.c:_cnc_ramp_stop' => [rx(q#if \( self->status.decelerating \|\| self->status.accelerating \) \{
+      _cnc_ramp_note_end \( self \) ; \}
+    self->status.decelerating = false ;
+    self->status.accelerating = false ; \}#), "the ramp stopped by its flags alone, its end noted"],
+  # A ramp's end, noted by a clock read alone; the age read from the flags
+  # and that note under the lock (a ramp under way reads 0, so a flag that
+  # reads set when none is would make every crash-watch abort a bump).
+  'cnc.c:_cnc_ramp_note_end' => [rx(q#self->ramp_end = ktime_get \( \) ;
+    self->ramp_ended = true ; \}#), "a ramp's end noted by a clock read alone"],
+  'cnc.c:cnc_get_ramp_age_ms' => [rx(q#bool in_progress , ended ;
+    ktime_t end ;
+    spin_lock_bh \( &self->status_lock \) ;
+    in_progress = self->status.accelerating \|\| self->status.decelerating ;
+    ended = self->ramp_ended ;
+    end = self->ramp_end ;
+    spin_unlock_bh \( &self->status_lock \) ;
+    return cnc_ramp_age_ms \( in_progress , ended , ended \? ktime_ms_delta \( ktime_get \( \) , end \) : 0 \) ; \}#),
+    "the ramp's age from its flags and its noted end, under the lock"],
   # The stepper faults, from the edge to the stop: the interrupt's take
   # through its rule, the tasklet's taking through its own, the stop into
   # the fault state; and the load, its faults and state through their rule,
@@ -714,7 +731,9 @@ my %reach = (
   # A notifier's callback set once per registration: the stepper driver's
   # panic, oops and reboot notifiers; the thermal driver's dead man's switch,
   # panic and oops notifiers; the head's dead man's switch notifier.
-  'cnc.c'       => { notifier_call => 3 },
+  # A ramp's end noted at both of its ends: its definition, the ramp stop,
+  # and the acceleration reaching the step frequency in the ramp timer.
+  'cnc.c'       => { notifier_call => 3, _cnc_ramp_note_end => 3 },
   'thermal.c'   => { notifier_call => 3 },
   'head.c'      => { notifier_call => 1 },
 );

@@ -298,6 +298,7 @@ int cnc_get_interlock_latch_reset(struct cnc *self);
 int cnc_get_laser_on_sampled(struct cnc *self);
 int cnc_get_laser_pgood_sampled(struct cnc *self);
 unsigned int cnc_get_stop_requests(struct cnc *self);
+u32 cnc_get_ramp_age_ms(struct cnc *self);
 int cnc_get_interlock_circuit(struct cnc *self);
 
 /**
@@ -591,6 +592,10 @@ struct cnc {
   u32 ramp_step_freq_delta;
   /** Timer that drives acceleration/deceleration updates. */
   struct hrtimer ramp_timer;
+  /** When the last ramp ended, and whether one has (cnc/ramp_age_ms).
+   *  Written with status_lock held or in the ramp timer's softirq. */
+  ktime_t ramp_end;
+  bool ramp_ended;
   /** Toggles the charge pump input during a cut to keep the laser on. */
   struct hrtimer charge_pump_timer;
   /** The liveness token (cnc_feed.h) and the thread that stamps it. */

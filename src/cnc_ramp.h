@@ -25,6 +25,9 @@
  * (cnc_backtrack.h), counted here in ticks the way the ramp timer plays
  * them.
  *
+ * A ramp's age (cnc_ramp_age_ms) is how long ago the last acceleration or
+ * deceleration ended, 0 while one is under way.
+ *
  * The arithmetic is kept free of kernel dependencies so the host test can
  * pin it; the ramp timer applies the same step functions.
  *
@@ -182,6 +185,37 @@ static inline int cnc_resume_lead_errno(uint32_t lead, uint32_t step_freq,
     return 0;
   }
   return (lead < cnc_ramp_accel_bytes(step_freq, delta)) ? -ERANGE : 0;
+}
+
+/** The ramp's age when none has ended since the module loaded, and the
+ *  most an age can read. */
+#define CNC_RAMP_AGE_NONE        0xFFFFFFFFu
+
+/**
+ * How long ago the last controlled ramp ended, in ms (cnc/ramp_age_ms): 0
+ * while an acceleration or a deceleration is under way (@in_progress),
+ * CNC_RAMP_AGE_NONE when none has ended since the module loaded
+ * (@ended_once false), otherwise @since_end_ms, the time since the last
+ * one ended, held to 0 .. CNC_RAMP_AGE_NONE. Each ramp changes the step
+ * frequency in steps; the head accelerometer's abort tier has tripped on
+ * the bench reference, at its default threshold, during a pause's ramps.
+ * A reader that judges the head accelerometer over an interval asks
+ * whether a ramp touched it.
+ */
+static inline uint32_t cnc_ramp_age_ms(bool in_progress, bool ended_once,
+                                       int64_t since_end_ms)
+{
+  if (in_progress) {
+    return 0u;
+  }
+  if (!ended_once) {
+    return CNC_RAMP_AGE_NONE;
+  }
+  if (since_end_ms <= 0) {
+    return 0u;
+  }
+  return (since_end_ms >= (int64_t)CNC_RAMP_AGE_NONE) ? CNC_RAMP_AGE_NONE
+                                                       : (uint32_t)since_end_ms;
 }
 
 #endif

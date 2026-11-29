@@ -380,6 +380,12 @@ static ssize_t stop_requests_show(struct device *dev, struct device_attribute *a
 }
 
 
+static ssize_t ramp_age_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+  return scnprintf(buf, PAGE_SIZE, "%u\n", cnc_get_ramp_age_ms(dev_get_drvdata(dev)));
+}
+
+
 
 /* A command attribute's write (attr_command): the command is called only
  * for a text it takes. A run and an enable take "1" alone, with one
@@ -516,6 +522,7 @@ DEFINE_DEVICE_ATTR(ATTR_MOTOR_LOCK, S_IRUSR|S_IWUSR, motor_lock_show, motor_lock
 DEFINE_DEVICE_ATTR(ATTR_STREAMING, S_IRUSR|S_IWUSR, streaming_show, streaming_store);
 DEFINE_DEVICE_ATTR(ATTR_UNDERRUNS, S_IRUSR, underruns_show, NULL);
 DEFINE_DEVICE_ATTR(ATTR_STOP_REQUESTS, S_IRUSR, stop_requests_show, NULL);
+DEFINE_DEVICE_ATTR(ATTR_RAMP_AGE_MS, S_IRUSR, ramp_age_ms_show, NULL);
 DEFINE_MODE_ATTR(ATTR_X_MODE, AXIS_X);
 DEFINE_MODE_ATTR(ATTR_Y_MODE, AXIS_Y);
 DEFINE_DECAY_ATTR(ATTR_X_DECAY, AXIS_X);
@@ -553,6 +560,7 @@ static struct attribute *cnc_attrs[] = {
   DEV_ATTR_PTR(ATTR_STREAMING),
   DEV_ATTR_PTR(ATTR_UNDERRUNS),
   DEV_ATTR_PTR(ATTR_STOP_REQUESTS),
+  DEV_ATTR_PTR(ATTR_RAMP_AGE_MS),
   DEV_ATTR_PTR(ATTR_SDMA_CONTEXT),
   DEV_ATTR_PTR(ATTR_X_MODE),
   DEV_ATTR_PTR(ATTR_Y_MODE),

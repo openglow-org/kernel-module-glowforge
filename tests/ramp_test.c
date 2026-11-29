@@ -19,7 +19,10 @@
  *     frequency's interval, each saturating step's, and the floor's;
  *   - a controlled stop's start: a stop during the acceleration starts the
  *     deceleration from where the ramp is, a stop at speed from the step
- *     frequency, and a stop during a deceleration changes nothing.
+ *     frequency, and a stop during a deceleration changes nothing;
+ *   - a ramp's age: 0 while one is under way, none before the first one
+ *     ends, the time since the last end otherwise, never negative or
+ *     wrapped.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -127,8 +130,23 @@ static void test_decel_start(void)
   CHECK(cnc_decel_from(false, true) == CNC_DECEL_UNDER_WAY);
 }
 
+/* The ramp's age: 0 while one is under way whatever the last end was,
+ * none before the first end, the time since the end otherwise, held to
+ * 0 .. none. */
+static void test_ramp_age(void)
+{
+  CHECK(cnc_ramp_age_ms(true, true, 5000) == 0u);
+  CHECK(cnc_ramp_age_ms(true, false, 0) == 0u);
+  CHECK(cnc_ramp_age_ms(false, false, 0) == CNC_RAMP_AGE_NONE);
+  CHECK(cnc_ramp_age_ms(false, true, 250) == 250u);
+  CHECK(cnc_ramp_age_ms(false, true, 0) == 0u);
+  CHECK(cnc_ramp_age_ms(false, true, -3) == 0u);
+  CHECK(cnc_ramp_age_ms(false, true, (int64_t)1 << 40) == CNC_RAMP_AGE_NONE);
+}
+
 int main(void)
 {
+  test_ramp_age();
   test_decel_start();
   test_decel_saturates_at_the_floor();
   test_accel_is_clamped_at_the_step_frequency();
