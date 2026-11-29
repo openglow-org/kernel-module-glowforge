@@ -78,7 +78,9 @@ struct cnc_cmd_ops {
   /** status_lock taken and released. */
   void (*lock)(void *ctx);
   void (*unlock)(void *ctx);
-  /** pulsebuf_lock taken and released. */
+  /** pulsebuf_lock taken and released. Called as (o->mutex_lock)(ctx):
+   * a lockdep kernel makes mutex_lock() a macro, and the parentheses keep
+   * it from rewriting the call. */
   void (*mutex_lock)(void *ctx);
   void (*mutex_unlock)(void *ctx);
   /** Under status_lock: the stop request (cnc_start_stop). */
@@ -173,7 +175,7 @@ static inline void cnc_disable_rail(const struct cnc_cmd_ops *o, void *ctx)
   struct cnc_cmd_answer a;
   bool rail_off;
 
-  o->mutex_lock(ctx);
+  (o->mutex_lock)(ctx);
   o->lock(ctx);
   a = cnc_cmd_answer(CNC_CMD_DISABLE, o->state(ctx));
   if (a.act == CNC_ACT_STOP_DISABLED) {
@@ -184,7 +186,7 @@ static inline void cnc_disable_rail(const struct cnc_cmd_ops *o, void *ctx)
   if (rail_off) {
     o->rail_off(ctx);
   }
-  o->mutex_unlock(ctx);
+  (o->mutex_unlock)(ctx);
 }
 
 /** A disable: the first part's errno. */
@@ -215,7 +217,7 @@ static inline int cnc_cmd_enable(const struct cnc_cmd_ops *o, void *ctx)
     o->note(ctx, CNC_NOTE_SHUT_DOWN, ret);
     return ret;
   }
-  o->mutex_lock(ctx);
+  (o->mutex_lock)(ctx);
   o->lock(ctx);
   live = o->live_faults(ctx);
   ret = cnc_shutdown_errno(o->reboot_stopped(ctx));
@@ -235,7 +237,7 @@ static inline int cnc_cmd_enable(const struct cnc_cmd_ops *o, void *ctx)
     } else if (ret && a.act == CNC_ACT_RECOVER) {
       o->note(ctx, CNC_NOTE_LINE_ASSERTED, ret);
     }
-    o->mutex_unlock(ctx);
+    (o->mutex_unlock)(ctx);
     return ret;
   }
   rail = o->power_on(ctx);
@@ -254,7 +256,7 @@ static inline int cnc_cmd_enable(const struct cnc_cmd_ops *o, void *ctx)
     o->note(ctx, CNC_NOTE_POWER_ON, ret);
     o->power_off(ctx);
   }
-  o->mutex_unlock(ctx);
+  (o->mutex_unlock)(ctx);
   return ret;
 }
 
