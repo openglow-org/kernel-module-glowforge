@@ -27,7 +27,8 @@
  * Four attributes are exposed:
  * - target: (range: [0, 255])
  *   The new brightness set-point. The LED fades from its current value to the
- *   target value. May be changed while the LED is already fading.
+ *   target value. May be changed while the LED is already fading or pulsing.
+ *   Reads back the value that was written.
  * - speed: (range: [0, 160])
  *   The speed at which the LED seeks its target brightness.
  *   Technically, this is controlling the mass-spring system's damping constant.
@@ -35,10 +36,13 @@
  *   The default is 64.
  * - pulse_on:  (milliseconds)
  * - pulse_off: (milliseconds)
- *   When both values are > 0, the LED's target will alternate between minimum
- *   and maximum brightness automatically.
- *   The delay between target=255 and target=0 is specified by pulse_on.
- *   The delay between target=0 and target=255 is specified by pulse_off.
+ *   When both values are > 0, the LED alternates between its target and 0
+ *   automatically, so LEDs pulsed together keep the proportions of their
+ *   targets.
+ *   The delay between aiming at the target and aiming at 0 is specified by
+ *   pulse_on.
+ *   The delay between aiming at 0 and aiming at the target is specified by
+ *   pulse_off.
  *   Both values are internally truncated to multiples of
  *   SMOOTH_MSECS_PER_UPDATE.
  *

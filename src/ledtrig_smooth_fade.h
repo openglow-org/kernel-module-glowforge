@@ -4,11 +4,12 @@
  *
  * The "smooth" LED trigger's fade: a critically damped mass-spring system
  * stepped every SMOOTH_MSECS_PER_UPDATE, in fixed point. The LED eases from
- * its value to its target; with both pulse periods set, the target swings
- * between 255 and 0 by itself. A fade ends once the value is within a
- * sixteenth of a count of the target, and the LED then stands on the target
- * itself, so a settled LED's target reads back the level that was written
- * (0 to 255), whatever path the fade took to it.
+ * its value to its target; with both pulse periods set, it swings between
+ * its target and 0 by itself, so the LEDs of one color keep their
+ * proportions through a pulse. The target is the level that was written (0
+ * to 255) and reads back as that, pulsing or not. A fade ends once the value
+ * is within a sixteenth of a count of the target, and the LED then stands on
+ * the target itself, whatever path the fade took to it.
  *
  * Free of kernel dependencies so it builds and is tested on the host.
  *
@@ -118,6 +119,7 @@ struct smooth_fade {
   fixed velocity;
   fixed accel;
   int pulse_counter;
+  bool pulse_dark; /* the pulse's off stretch: the fade aims at 0 */
 };
 
 /** An LED at rest on @level (0 to 255), damping at "speed" 64. */
@@ -153,17 +155,20 @@ static inline unsigned int smooth_speed(const struct smooth_fade *s)
   return (unsigned int)(uint8_t)(s->c.ipart << SMOOTH_SPEED_C_SHIFT);
 }
 
-/* The pulse's next target, while both periods are set. Returns whether the
- * LED pulses. */
+/* The pulse's next stretch, while both periods are set: on, the fade aims
+ * at the target; off, at 0. Returns whether the LED pulses. */
 static inline bool smooth_update_pulser(struct smooth_fade *s)
 {
   bool pulsing = (s->pulse_on_count && s->pulse_off_count);
-  if (!pulsing) { return false; }
+  if (!pulsing) {
+    s->pulse_dark = false;
+    return false;
+  }
 
   if (s->pulse_counter == 0) {
-    s->target = FIXED_INT(255);
+    s->pulse_dark = false;
   } else if (s->pulse_counter == s->pulse_on_count) {
-    s->target = FIXED_INT(0);
+    s->pulse_dark = true;
     s->pulse_counter = -s->pulse_off_count;
   }
   s->pulse_counter++;
@@ -197,6 +202,8 @@ static inline bool smooth_set_pulse_periods(struct smooth_fade *s, int on, int o
 static inline bool smooth_step(struct smooth_fade *s, int *level)
 {
   bool pulsing = smooth_update_pulser(s);
+  /* Where the fade aims: the target, or 0 in a pulse's off stretch. */
+  fixed aim = s->pulse_dark ? FIXED_INT(0) : s->target;
   bool settled;
   int lv;
 
@@ -205,8 +212,8 @@ static inline bool smooth_step(struct smooth_fade *s, int *level)
   /* https://en.wikipedia.org/wiki/Damping#Critical_damping_.28.CE.B6_.3D_1.29 */
   fixed k = fixdiv4(fixmul(s->c, s->c));
 
-  /* Fspring = k * (target - value[t]) */
-  fixed offset = fixsub(s->target, s->value);
+  /* Fspring = k * (aim - value[t]) */
+  fixed offset = fixsub(aim, s->value);
   fixed fspring = fixmul(offset, k);
   /* -Fdamping = c * v[t] */
   fixed fdamping_neg = fixmul(s->c, s->velocity);

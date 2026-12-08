@@ -11,7 +11,9 @@
  * level, 255 included. The attribute writes are replayed in the writers'
  * order, each followed by the step its store handler takes. A step whose
  * corrected brightness equals the last one sent sends nothing
- * (smooth_send_due).
+ * (smooth_send_due). A pulse swings between the written target and 0: the
+ * target reads back as written at every step, no channel rises past it, and
+ * the channels of the breathing white keep the proportions of their targets.
  *
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
@@ -100,7 +102,8 @@ static const struct { const char *name; unsigned int level; int on, off; unsigne
   { "red flash",           255, 1000, 1000, 160 },
   { "teal, green",         180, 1400, 1400,  16 },
   { "teal, blue",          200, 1400, 1400,  16 },
-  { "breathing white",     200, 1800, 1800,  12 },
+  { "breathing white, red", 200, 1800, 1800, 12 },
+  { "breathing white, green and blue", 255, 1800, 1800, 12 },
   { "solid white",         255,    0,    0,  64 },
   { "solid green, blue",    40,    0,    0,  64 },
 };
@@ -181,8 +184,60 @@ static void test_same_level_not_sent(void)
         "%d sends over %d steps, %d repeated", sends, 2 * cycle, repeat);
 }
 
+/* A pulse swings between the written target and 0. Every pulsing pattern,
+ * over its third cycle: the target reads back as written at every step and
+ * the level never passes it; a pattern at speed 160 comes within four
+ * counts of its target and of 0. The breathing white's two levels (patterns[5] and [6]), stepped
+ * together, keep the proportion of their targets to within a count. */
+static void test_pulse_swings_to_its_target(void)
+{
+  for (unsigned int p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
+    int cycle = (patterns[p].on + patterns[p].off) / SMOOTH_MSECS_PER_UPDATE;
+    int want = (int)patterns[p].level, hi = -1, lo = 256, misread = 0;
+    struct led l;
+    if (!cycle)
+      continue;
+    smooth_fade_rest(&l.f, 0);
+    l.timer = false;
+    pattern(&l, patterns[p].level, patterns[p].on, patterns[p].off, patterns[p].speed);
+    run(&l, 2 * cycle);
+    for (int i = 0; i < cycle; i++) {
+      step(&l);
+      misread += (smooth_target(&l.f) != want);
+      if (l.level > hi) hi = l.level;
+      if (l.level < lo) lo = l.level;
+    }
+    CHECK(misread == 0 && l.timer, "%s: target misread at %d of %d steps, timer %d",
+          patterns[p].name, misread, cycle, l.timer);
+    CHECK(hi <= want && hi > lo, "%s: swings %d to %d, target %d", patterns[p].name, lo, hi, want);
+    if (patterns[p].speed == 160)
+      CHECK(hi > want - 4 && lo < 4, "%s: swings %d to %d, target %d", patterns[p].name, lo, hi, want);
+  }
+
+  struct led r, g;
+  int cycle = (patterns[5].on + patterns[5].off) / SMOOTH_MSECS_PER_UPDATE;
+  int worst = 0, peak = 0;
+  smooth_fade_rest(&r.f, 0);
+  smooth_fade_rest(&g.f, 0);
+  r.timer = g.timer = false;
+  pattern(&r, patterns[5].level, patterns[5].on, patterns[5].off, patterns[5].speed);
+  pattern(&g, patterns[6].level, patterns[6].on, patterns[6].off, patterns[6].speed);
+  for (int i = 0; i < 3 * cycle; i++) {
+    step(&r);
+    step(&g);
+    int off = r.level * (int)patterns[6].level - g.level * (int)patterns[5].level;
+    if (off < 0) off = -off;
+    if (off > worst) worst = off;
+    if (g.level > peak) peak = g.level;
+  }
+  CHECK(worst < 2 * (int)patterns[6].level && peak > 128,
+        "breathing white: red off its proportion of green by %d (a count is %d), green peaks at %d",
+        worst, (int)patterns[6].level, peak);
+}
+
 int main(void)
 {
+  test_pulse_swings_to_its_target();
   test_put_out_reads_zero();
   test_fade_settles_on_its_level();
   test_same_level_not_sent();
