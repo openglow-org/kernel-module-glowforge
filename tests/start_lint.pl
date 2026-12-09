@@ -39,7 +39,16 @@
 #     sound's start does not ask the gate in one hold of status_lock with
 #     the state and the claim it reads there, the sound's end does not go
 #     through the gate under that lock, or the gate is reached anywhere
-#     but the commit, the remove and those two calls;
+#     but the commit, the remove and those two calls; the remove does not
+#     silence a playing sound and forget the engine;
+#   - the sound driver (sound.c) starts its hardware anywhere but the gate's
+#     start, asks for a start anywhere but a write that finds no sound on,
+#     enables the PWM or its FIFO interrupt, turns the amplifier on or off,
+#     or marks the sound on or off outside the functions that own each; its
+#     stop does not turn the amplifier off, the interrupt off and the PWM
+#     off; or a function the gate reaches, or the interrupt, names a call
+#     that may sleep (the clock framework's, a mutex, a wait, an
+#     allocation): each runs under the engine's status_lock;
 #   - the commit does not decide under status_lock, taken just before it,
 #     with the fault from cnc_start_faulted (latched, pending or on the
 #     line, the lines read by _cnc_live_faults) and the stop from
@@ -122,6 +131,11 @@ my $rates = qr/ret\s*=\s*cnc_start_rates_errno\(&self->start,\s*self->status\.st
 # match, each exactly once, or [pattern, count] for another count.
 my $answer = sub { my ($cmd) = @_; return qr/a\s*=\s*cnc_cmd_answer\(CNC_CMD_$cmd,\s*self->status\.state\);/; };
 my $setting = qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*cnc_motor_setting_errno\(&self->start,\s*self->status\.state\);/;
+# Calls that may sleep: none under the engine's status_lock, where the
+# gate's calls run, nor in the sound's interrupt.
+my $sleeps = qr/\b(?:clk_\w+|mutex_\w+|down\w*|msleep\w*|usleep_range|schedule\w*|wait_event\w*|
+                    wait_for_completion\w*|k[mzc]alloc|kvmalloc|vmalloc|copy_(?:from|to)_user|flush_\w+|
+                    cancel_\w+_sync)\s*\(/x;
 my %rules = (
   'cnc.c:_driver_stop' => [ qr/cnc_start_stop\(&self->start\);/ ],
   # The stop, the halt, the disable and the enable are cnc_cmd.h's
@@ -231,6 +245,33 @@ my %rules = (
     qr/spin_lock_bh\(&self->status_lock\);\s*sound_gate_end\(&self->sound,\s*ctx,\s*cut\);\s*spin_unlock_bh\(&self->status_lock\);/ ],
   'cnc.c:cnc_sound_engine_clear' => [
     qr/spin_lock_bh\(&self->status_lock\);\s*sound_gate_motion\(&self->sound\);\s*spin_unlock_bh\(&self->status_lock\);\s*sound_engine\s*=\s*NULL;/ ],
+  'cnc.c:cnc_remove' => [ qr/\bcnc_sound_engine_clear\(self\);/ ],
+  # The sound driver: the hardware started by the gate's start alone, from
+  # a write that finds no sound on; stopped whole (the amplifier, the
+  # interrupt, the PWM); and nothing the gate or the interrupt reaches may
+  # sleep.
+  'sound.c:sound_gate_op_start' => [
+    qr/spin_lock_irqsave\(&self->lock,\s*flags\);\s*sound_hw_start\(self\);\s*spin_unlock_irqrestore\(&self->lock,\s*flags\);\s*\}\s*$/,
+    [ $sleeps, 0 ] ],
+  'sound.c:sound_hw_start' => [
+    qr/writel\(cr\s*\|\s*PWMCR_EN,\s*self->base\s*\+\s*PWMCR\);\s*writel\(PWMIR_FIE,\s*self->base\s*\+\s*PWMIR\);\s*self->fed\s*=\s*true;\s*self->on\s*=\s*true;\s*\}\s*$/,
+    [ $sleeps, 0 ] ],
+  # The rate the start reads: the probe's own reading, no clock call.
+  'sound.c:sound_rate' => [ qr/return\s+sound_rate_hz\(self->per_hz,\s*self->prescale\);/, [ $sleeps, 0 ] ],
+  'sound.c:sound_hw_stop' => [
+    qr/^static\s+void\s+sound_hw_stop\(struct\s+sound\s*\*self\)\s*\{\s*gpiod_set_value\(self->amp,\s*0\);\s*writel\(0,\s*self->base\s*\+\s*PWMIR\);\s*writel\(0,\s*self->base\s*\+\s*PWMCR\);\s*self->fed\s*=\s*false;\s*self->on\s*=\s*false;\s*\}\s*$/ ],
+  'sound.c:sound_cut' => [
+    qr/\{\s*sound_hw_stop\(self\);\s*kfifo_reset\(&self->queue\);\s*self->cut_gen\+\+;\s*\}\s*$/, [ $sleeps, 0 ] ],
+  'sound.c:sound_gate_op_silence' => [
+    qr/if\s*\(self->on\)\s*\{\s*sound_cut\(self\);\s*self->cuts\+\+;\s*\}/, [ $sleeps, 0 ] ],
+  'sound.c:sound_gate_op_finish' => [ [ $sleeps, 0 ] ],
+  'sound.c:sound_service' => [ [ $sleeps, 0 ] ],
+  'sound.c:sound_irq' => [ [ $sleeps, 0 ] ],
+  'sound.c:sound_feed_take' => [ [ $sleeps, 0 ] ],
+  'sound.c:sound_feed_put' => [ [ $sleeps, 0 ] ],
+  'sound.c:sound_feed_amp_on' => [ qr/\{[^{}]*gpiod_set_value\(self->amp,\s*1\);\s*\}\s*$/, [ $sleeps, 0 ] ],
+  'sound.c:sound_write' => [
+    qr/on\s*=\s*self->on;\s*if\s*\(on\s*&&\s*put\s*&&\s*!self->fed\)\s*\{\s*sound_service\(self\);\s*\}\s*spin_unlock_irqrestore\(&self->lock,\s*flags\);\s*if\s*\(!on\)\s*\{\s*ret\s*=\s*cnc_sound_start\(&sound_gate_ops,\s*self\);/ ],
   'cnc.c:cnc_run' => [ qr/\.preserve_power\s*=\s*false\s*\}/ ],
   'cnc.c:cnc_backtrack' => [ qr/\.preserve_power\s*=\s*true\s*\}/ ],
   'cnc.c:cnc_resume' => [ qr/\.preserve_power\s*=\s*true\s*\}/ ],
@@ -277,7 +318,18 @@ my %only_in = (
   "FIRE's pin" => [ qr/\bPIN_LASER_ON\b/,
                      'cnc.c:laser_inhibit_bits cnc.c:_cnc_decel_start cnc.c:cnc_run_claimed cnc.c:_cnc_latch_drive ' .
                      'cnc.c:cnc_get_laser_enable cnc.c:cnc_get_interlock_circuit cnc_pins.c:DEFINE_PIN_CHANGE_SET' ],
-  'a GPIO through its descriptor' => [ qr/\b(?:gpiod_\w+|gpio_to_desc)\s*\(/, '' ],
+  # The speaker amplifier's enable is the one descriptor: on once a sound's
+  # lead is spent, off at the sound's stop, taken (off) by the probe.
+  'a GPIO through its descriptor' => [ qr/\b(?:gpiod_\w+|gpio_to_desc)\s*\(/,
+                     'sound.c:sound_feed_amp_on sound.c:sound_hw_stop sound.c:sound_probe' ],
+  # The sound's hardware: started by the gate's start alone, asked for by a
+  # write alone; the PWM enabled by the start, its FIFO interrupt by the
+  # start and the feed; on and off written by the start and the stop.
+  'sound_hw_start(' => [ qr/\bsound_hw_start\s*\(/, 'sound.c:sound_gate_op_start sound.c:sound_hw_start' ],
+  'cnc_sound_start(' => [ qr/\bcnc_sound_start\s*\(/, 'sound.c:sound_write cnc.c:cnc_sound_start' ],
+  'the sound PWM enabled' => [ qr/\bPWMCR_EN\b/, 'sound.c:sound_hw_start' ],
+  "the sound's FIFO interrupt enabled" => [ qr/\bPWMIR_FIE\b/, 'sound.c:sound_hw_start sound.c:sound_service' ],
+  'the sound marked on or off' => [ qr/\bself->on\s*=(?!=)/, 'sound.c:sound_hw_start sound.c:sound_hw_stop' ],
   # The pin sets, each applied only where its rule is: the startup set at
   # the power-on, the stop set at a stop at once, the shutdown set at a stop
   # to disabled or after the reboot stop, at the two commits it refuses, at
@@ -377,6 +429,7 @@ sub in_region {
 
 my @files = sort glob("$dir/cnc*.c");
 push @errors, "no cnc*.c sources in $dir" unless @files;
+push @files, "$dir/sound.c";
 for my $path (@files) {
   open(my $fh, '<', $path) or die "$path: $!";
   local $/;

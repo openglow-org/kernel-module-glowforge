@@ -106,6 +106,10 @@ struct sound {
   void __iomem *base;
   struct clk *clk_ipg;
   struct clk *clk_per;
+  /** The per clock's rate, read once at the probe: the sound's start runs
+   *  under the engine's status_lock, where the clock framework's own lock
+   *  cannot be taken. */
+  unsigned long per_hz;
   /** The amplifier's enable. */
   struct gpio_desc *amp;
   struct miscdevice miscdev;
@@ -170,7 +174,7 @@ static const struct sound_feed_ops sound_feed_ops = {
 
 static unsigned int sound_rate(struct sound *self)
 {
-  return sound_rate_hz(clk_get_rate(self->clk_per), self->prescale);
+  return sound_rate_hz(self->per_hz, self->prescale);
 }
 
 /* The PWM from reset to running, the lead's first samples in its FIFO.
@@ -600,6 +604,7 @@ int sound_probe(struct platform_device *pdev)
   if (IS_ERR(self->clk_per)) {
     return dev_err_probe(&pdev->dev, PTR_ERR(self->clk_per), "no per clock");
   }
+  self->per_hz = clk_get_rate(self->clk_per);
   /* The amplifier off from here on, until a sound's lead is spent. */
   self->amp = devm_gpiod_get(&pdev->dev, "enable", GPIOD_OUT_LOW);
   if (IS_ERR(self->amp)) {

@@ -109,13 +109,14 @@ static const struct { const char *name; unsigned int level; int on, off; unsigne
 };
 
 /* Any pattern, put out at any step of its cycle, settles dark: target 0,
- * nothing shown. */
+ * nothing shown. Replaced at any step by a solid light, the dark stretch of
+ * a pulse included, it settles on that light. */
 static void test_put_out_reads_zero(void)
 {
   for (unsigned int p = 0; p < sizeof(patterns) / sizeof(patterns[0]); p++) {
     int cycle = (patterns[p].on + patterns[p].off) / SMOOTH_MSECS_PER_UPDATE;
     int steps = cycle ? cycle : 100;
-    int bad = 0;
+    int bad = 0, bad_solid = 0;
     for (int at = 0; at < steps; at++) {
       struct led l;
       smooth_fade_rest(&l.f, 0);
@@ -129,8 +130,21 @@ static void test_put_out_reads_zero(void)
           fprintf(stderr, "  %s put out at step %d: settled %d, target %d, level %d\n",
                   patterns[p].name, at, settled, smooth_target(&l.f), l.level);
       }
+      smooth_fade_rest(&l.f, 0);
+      l.timer = false;
+      pattern(&l, patterns[p].level, patterns[p].on, patterns[p].off, patterns[p].speed);
+      run(&l, 2 * steps + at);
+      pattern(&l, 255, 0, 0, 64);
+      settled = settle(&l);
+      if (!settled || smooth_target(&l.f) != 255 || l.level != 255) {
+        if (!bad_solid++)
+          fprintf(stderr, "  %s made solid at step %d: settled %d, target %d, level %d\n",
+                  patterns[p].name, at, settled, smooth_target(&l.f), l.level);
+      }
     }
     CHECK(bad == 0, "%s: %d of %d put-outs did not settle at target 0", patterns[p].name, bad, steps);
+    CHECK(bad_solid == 0, "%s: %d of %d changes to a solid light did not settle on it", patterns[p].name,
+          bad_solid, steps);
   }
 }
 
