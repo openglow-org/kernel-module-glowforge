@@ -30,6 +30,7 @@
 #include "cnc_interlock.h"
 #include "cnc_life.h"
 #include "cnc_pins.h"
+#include "sound_gate.h"
 #include "uapi/glowforge.h"
 
 #include <linux/dma-mapping.h>
@@ -577,6 +578,9 @@ struct cnc {
    *  moves (cnc_backtrack.h), under status_lock: one start at a time, and
    *  a start a stop landed on is refused at its commit. */
   struct cnc_start start;
+  /** The gate between a run and the speaker's sound (sound_gate.h), under
+   *  status_lock: a run's commit silences a playing sound. */
+  struct sound_gate sound;
   /**
    * Atomic bitfield indicating faults that have not been handled.
    * If a fault needs to be asserted (esp. in hardirq context), use set_bit()

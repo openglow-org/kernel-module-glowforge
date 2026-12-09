@@ -33,6 +33,7 @@
 #define PIC_GROUP_NAME            "pic"
 #define THERMAL_GROUP_NAME        "thermal"
 #define HEAD_GROUP_NAME           "head"
+#define SOUND_GROUP_NAME          "sound"
 
 #define ROOT_CLASS_NAME           "class"
 #define LED_GROUP_NAME            "leds"
@@ -40,6 +41,8 @@
 #define PULSE_DEVICE_NAME         "glowforge"
 #define PULSE_DEVICE_DIR          "/dev/"
 #define PULSE_DEVICE_PATH         PULSE_DEVICE_DIR PULSE_DEVICE_NAME
+
+#define SOUND_DEVICE_NAME         "glowforge_sound"
 
 #define ATTR_STATE                state
 #define ATTR_FAULTS               faults

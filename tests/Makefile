@@ -11,7 +11,7 @@ CFLAGS  += -std=gnu11 -Wall -Wextra -Werror -I../src
 
 TESTS = interlock_test backtrack_test pic_stats_test heater_lease_test pic_reply_test head_format_test \
 	ledtrig_smooth_test head_verify_test latch_holders_test ramp_test sdma_script_test pwm_duty_test feed_test \
-	pin_tables_test
+	pin_tables_test sound_test
 
 .PHONY: all check clean
 
@@ -65,6 +65,9 @@ latch_holders_test: latch_holders_test.c ../src/latch_holders.h
 feed_test: feed_test.c ../src/cnc_feed.h ../src/uapi/glowforge.h
 	$(CC) $(CFLAGS) -o $@ feed_test.c
 
+sound_test: sound_test.c ../src/sound_gate.h
+	$(CC) $(CFLAGS) -o $@ sound_test.c
+
 # The pin tables and what applies them (io.c, whole), built against the
 # host's stand-ins for the kernel headers io.h and io.c include (hostinc/);
 # io.h's #pragma mark lines are the module's own (its Kbuild flags take
@@ -86,8 +89,8 @@ pin_tables_test: pin_tables_test.c ../src/cnc_pins.c ../src/cnc_pins.h ../src/cn
 # the run start's claim, the stops that refuse it, the zero idle laser
 # sample, the commands' sequences and ops reached by their commands alone,
 # the rail's on and off, the FIRE drive's restores, FIRE's pin, the pin
-# sets, the driver's state and the motor settings' locks are where their
-# rules need them.
+# sets, the driver's state, the motor settings' locks and the sound's gate
+# are where their rules need them.
 # teardown_lint.pl: every driver's shutdown hook and suppress_bind_attrs,
 # the reboot stop, the commands, their ops and what the ops end in, the
 # stepper faults' handler, tasklet and load, the controlled stop's start,

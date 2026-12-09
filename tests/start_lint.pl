@@ -34,6 +34,12 @@
 #   - the run start does not take the claim (once the reboot stop's refusal
 #     passes), or does not give it back after the claimed start returns,
 #     or can return any other way once it holds the claim;
+#   - the commit does not silence a playing sound (sound_gate_motion,
+#     src/sound_gate.h) straight before it goes to the running state, a
+#     sound's start does not ask the gate in one hold of status_lock with
+#     the state and the claim it reads there, the sound's end does not go
+#     through the gate under that lock, or the gate is reached anywhere
+#     but the commit, the remove and those two calls;
 #   - the commit does not decide under status_lock, taken just before it,
 #     with the fault from cnc_start_faulted (latched, pending or on the
 #     line, the lines read by _cnc_live_faults) and the stop from
@@ -205,7 +211,7 @@ my %rules = (
     # No goto: none can jump from above the lock past the publish.
     [ qr/\bgoto\b/, 0 ],
     qr/spin_lock_bh\(&self->status_lock\);\s*faulted\s*=\s*cnc_start_faulted\(self->status\.triggered_faults,\s*\(u32\)self->pending_faults,\s*_cnc_live_faults\(self\),\s*self->ignored_faults\);\s*ret\s*=\s*cnc_run_commit_errno\(faulted,\s*cnc_start_stopped\(&self->start,\s*stop_gen\),\s*self->status\.state,\s*self->status\.engine_unknown,\s*self->status\.shut_down\);/,
-    qr/\}\s*else\s+if\s*\(!ret\)\s*\{\s*bool\s+waypoint_armed\s*=\s*\(num_steps\s*>\s*0\);\s*self->status\.state\s*=\s*STATE_RUNNING;/,
+    qr/\}\s*else\s+if\s*\(!ret\)\s*\{\s*bool\s+waypoint_armed\s*=\s*\(num_steps\s*>\s*0\);\s*sound_gate_motion\(&self->sound\);\s*self->status\.state\s*=\s*STATE_RUNNING;/,
     qr/self->status\.state\s*=\s*STATE_RUNNING;/,
     qr/if\s*\(!opts\.preserve_power\)\s*\{\s*io_pwm_write_sample\(&self->laser_pwm,\s*LASER_PWM_IDLE_SAMPLE\);\s*\}(?:(?!sdma_set_channel_priority|spin_lock_bh|epit_start).)*spin_lock_bh\(&self->status_lock\);\s*faulted\s*=/s,
     qr/sdma_set_channel_priority\(/,
@@ -216,6 +222,15 @@ my %rules = (
     qr/spin_unlock_bh\(&self->status_lock\);\s*mutex_unlock\(&self->pulsebuf_lock\);\s*return\s+ret;\s*\}\s*$/ ],
   'cnc.c:_cnc_live_faults' => [
     qr/u32\s+live\s*=\s*0;\s*int\s+i;\s*for\s*\(i\s*=\s*0;\s*i\s*<\s*NUM_STEPPER_FAULT_SIGNALS;\s*i\+\+\)\s*\{\s*if\s*\(gpio_get_value\(self->gpios\[stepper_fault_gpios\[i\]\]\)\s*==\s*0\)\s*\{\s*live\s*\|=\s*\(1\s*<<\s*i\);\s*\}\s*\}\s*return\s+live;\s*\}\s*$/ ],
+  # A sound's start and end through the gate, in one hold of status_lock
+  # each; the remove silences a playing sound under it before the engine
+  # is forgotten.
+  'cnc.c:cnc_sound_start' => [
+    qr/spin_lock_bh\(&self->status_lock\);\s*ret\s*=\s*sound_gate_start\(&self->sound,\s*self->status\.state\s*==\s*STATE_RUNNING,\s*self->start\.claimed,\s*ops,\s*ctx\);\s*spin_unlock_bh\(&self->status_lock\);/ ],
+  'cnc.c:cnc_sound_end' => [
+    qr/spin_lock_bh\(&self->status_lock\);\s*sound_gate_end\(&self->sound,\s*ctx,\s*cut\);\s*spin_unlock_bh\(&self->status_lock\);/ ],
+  'cnc.c:cnc_sound_engine_clear' => [
+    qr/spin_lock_bh\(&self->status_lock\);\s*sound_gate_motion\(&self->sound\);\s*spin_unlock_bh\(&self->status_lock\);\s*sound_engine\s*=\s*NULL;/ ],
   'cnc.c:cnc_run' => [ qr/\.preserve_power\s*=\s*false\s*\}/ ],
   'cnc.c:cnc_backtrack' => [ qr/\.preserve_power\s*=\s*true\s*\}/ ],
   'cnc.c:cnc_resume' => [ qr/\.preserve_power\s*=\s*true\s*\}/ ],
@@ -229,6 +244,10 @@ my %rules = (
 # nowhere at all).
 my %only_in = (
   'self->status.state = STATE_RUNNING' => [ qr/self->status\.state\s*=\s*STATE_RUNNING\b/, 'cnc.c:cnc_run_claimed' ],
+  # The sound's gate: silenced by the commit and the remove, asked by a
+  # sound's start and its end.
+  'the sound gate' => [ qr/\bself->sound\b/,
+                     'cnc.c:cnc_run_claimed cnc.c:cnc_sound_engine_clear cnc.c:cnc_sound_start cnc.c:cnc_sound_end' ],
   # The 40 V rail comes on at an enable's power-on and nowhere else; it goes
   # off at a disable, a refused enable and the remove (the enable's and
   # the disable's ops, cnc_cmd.h's sequences).
@@ -301,7 +320,7 @@ my %start_readers = map { $_ => 1 } (keys %start_writers, qw(cnc.c:cnc_set_step_
                                      cnc.c:cnc_set_ramp_rate_hz_per_s cnc.c:cnc_run_claimed
                                      cnc.c:cnc_set_microstep_mode cnc.c:cnc_set_decay_mode
                                      cnc.c:cnc_set_motor_lock cnc_api.c:pulsedev_open
-                                     cnc.c:cnc_get_stop_requests));
+                                     cnc.c:cnc_get_stop_requests cnc.c:cnc_sound_start));
 my $start_read_call = qr/\b(?:cnc_start_rates_errno|cnc_motor_setting_errno|cnc_start_stopped|cnc_start_requests)\s*\(\s*&\s*\z/;
 my $assign = qr/\s*(?:[-+*\/|&^]?=(?!=)|\+\+|--)/;
 

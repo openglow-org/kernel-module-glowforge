@@ -37,4 +37,20 @@ void cnc_remove(struct platform_device *pdev);
 
 void cnc_shutdown(struct platform_device *pdev);
 
+struct sound_gate_ops;
+
+/**
+ * A sound's start, through the engine's gate (sound_gate.h): 0 with the
+ * sound's hardware started by @ops->start, -EBUSY while a run plays or a
+ * run start holds the claim, -ENODEV with no engine probed. A sound plays
+ * only under a probed engine, whose run starts silence it.
+ */
+int cnc_sound_start(const struct sound_gate_ops *ops, void *ctx);
+
+/**
+ * The sound's own end: @ops->finish runs under the gate, and the gate opens
+ * when it says the hardware stopped. With @cut the sound stops now.
+ */
+void cnc_sound_end(void *ctx, bool cut);
+
 #endif

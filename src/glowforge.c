@@ -39,6 +39,7 @@
 #include "cnc.h"
 #include "head.h"
 #include "thermal.h"
+#include "sound.h"
 #include "heater_lease.h"
 #include "pic_sampler_policy.h"
 #include "uapi/glowforge.h"
@@ -54,6 +55,7 @@ int cnc_enabled = 1;
 int pic_enabled = 1;
 int thermal_enabled = 1;
 int head_enabled = 1;
+int sound_enabled = 1;
 /** How long the CPU stays busy before every sensor-PIC transaction, in
  *  microseconds (pic.c); 0 turns it off, more than PIC_SETTLE_MAX_US is
  *  taken as that. Root may write it at run time: a write is held to the
@@ -75,6 +77,7 @@ module_param(cnc_enabled, int, 0);
 module_param(pic_enabled, int, 0);
 module_param(thermal_enabled, int, 0);
 module_param(head_enabled, int, 0);
+module_param(sound_enabled, int, 0);
 /* A write of pic_settle_us, at load or at run time: read whole and held to
  * PIC_SETTLE_MAX_US (pic_settle_parse), then stored for the next PIC
  * transaction, which reads it once (pic.c). Anything but a decimal count
@@ -198,6 +201,22 @@ static struct platform_driver thermal = {
 };
 
 
+static struct of_device_id sound_dt_ids[] = {
+  { .compatible = "glowforge,sound" },
+  {}
+};
+
+static struct platform_driver sound = {
+  .probe  = sound_probe,
+  .remove = sound_remove,
+  .shutdown = sound_shutdown,
+  .driver = {
+    .name = "glowforge_sound",
+    .suppress_bind_attrs = true,
+    .of_match_table = of_match_ptr(sound_dt_ids)
+  }
+};
+
 static int __init glowforge_init(void)
 {
   int status = 0;
@@ -238,9 +257,18 @@ static int __init glowforge_init(void)
     goto failed_cnc_init;
   }
 
+  /* Initialize the speaker, after the engine whose gate it plays under */
+  status = platform_driver_register(&sound);
+  if (status < 0) {
+    pr_err("failed to initialize sound driver\n");
+    goto failed_sound_init;
+  }
+
   pr_info("%s: done\n", __func__);
   return 0;
 
+failed_sound_init:
+  platform_driver_unregister(&cnc);
 failed_cnc_init:
   platform_driver_unregister(&thermal);
 failed_thermal_init:
@@ -257,6 +285,7 @@ module_init(glowforge_init);
 static void __exit glowforge_exit(void)
 {
   pr_info("%s: started\n", __func__);
+  platform_driver_unregister(&sound);
   platform_driver_unregister(&cnc);
   platform_driver_unregister(&thermal);
   i2c_del_driver(&head);
@@ -272,6 +301,7 @@ static struct of_device_id glowforge_dt_ids[] = {
   { .compatible = "glowforge,cnc" },
   { .compatible = "glowforge,head" },
   { .compatible = "glowforge,pic" },
+  { .compatible = "glowforge,sound" },
   { .compatible = "glowforge,thermal" },
   {}
 };

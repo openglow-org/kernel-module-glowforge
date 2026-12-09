@@ -171,6 +171,7 @@ my %hooks = (
   pic_driver => 'pic_shutdown',
   cnc        => 'cnc_shutdown',
   thermal    => 'thermal_shutdown',
+  sound      => 'sound_shutdown',
 );
 
 # Every name a held text holds: none may be #defined in a driver source.
@@ -242,6 +243,9 @@ my %hook_body = (
     dev_info \( &pdev->dev , , __func__ \) ;
     thermal_safe_shutdown \( &thermal_safe_ops , self , &self->leases \) ;
     dev_info \( &pdev->dev , , __func__ \) ; \}#), "the thermal driver's shutdown through thermal_safe.h"],
+  'sound.c:sound_shutdown' => [rx(q#struct sound \*self = platform_get_drvdata \( pdev \) ;
+    if \( !sound_enabled \|\| !self \) \{ return ; \}
+    cnc_sound_end \( self , true \) ; \}#), "the sound driver's shutdown hook cuts the sound through the gate"],
   'thermal.c:thermal_panic_handler' => [rx(q#thermal_safe_panic \( &thermal_safe_ops , container_of \( nb , struct thermal , panic_notifier \) \) ;
     return NOTIFY_DONE ; \}#), 'the heat sources low at every panic'],
   'thermal.c:thermal_die_handler' => [rx(q#if \( action == DIE_OOPS \) \{
@@ -1103,7 +1107,7 @@ sub enclosing {
 }
 
 my @files = qw(glowforge.c cnc.c cnc_api.c cnc_buffer.c cnc_interlock.c cnc_pins.c
-               head.c head_api.c pic.c pic_api.c thermal.c io.c);
+               head.c head_api.c pic.c pic_api.c thermal.c io.c sound.c);
 my (%text, %funcs, %regions);
 for my $file (@files) {
   $text{$file} = read_src($file);

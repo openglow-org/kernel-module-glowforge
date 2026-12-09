@@ -873,6 +873,10 @@ static int cnc_run_claimed(struct cnc *self, struct cnc_run_options opts,
     /* The waypoint action is only meaningful when a waypoint is
      * actually armed (num_steps > 0): scratch7 == 0 never fires. */
     bool waypoint_armed = (num_steps > 0);
+    /* A playing sound stops here, ahead of the engine's timer: a run
+     * and a sound never play together, and a run never waits for one
+     * (sound_gate.h). */
+    sound_gate_motion(&self->sound);
     self->status.state = STATE_RUNNING;
     self->status.waypoint_armed = waypoint_armed;
     self->status.decel_on_interrupt = opts.decelerate && waypoint_armed;
@@ -2048,6 +2052,60 @@ void cnc_shutdown(struct platform_device *pdev)
 }
 
 
+/* The probed engine, for the sound's start and end: set at the probe's
+ * end, cleared at the remove's start, and held across each call so the
+ * engine's data outlives it. Taken before status_lock, never under it. */
+static DEFINE_SPINLOCK(sound_engine_lock);
+static struct cnc *sound_engine;
+
+static void cnc_sound_engine_set(struct cnc *self)
+{
+  spin_lock_bh(&sound_engine_lock);
+  sound_engine = self;
+  spin_unlock_bh(&sound_engine_lock);
+}
+
+/* The remove's: a playing sound silenced, and no sound starts again. */
+static void cnc_sound_engine_clear(struct cnc *self)
+{
+  spin_lock_bh(&sound_engine_lock);
+  spin_lock_bh(&self->status_lock);
+  sound_gate_motion(&self->sound);
+  spin_unlock_bh(&self->status_lock);
+  sound_engine = NULL;
+  spin_unlock_bh(&sound_engine_lock);
+}
+
+int cnc_sound_start(const struct sound_gate_ops *ops, void *ctx)
+{
+  struct cnc *self;
+  int ret = -ENODEV;
+  spin_lock_bh(&sound_engine_lock);
+  self = sound_engine;
+  if (self) {
+    spin_lock_bh(&self->status_lock);
+    ret = sound_gate_start(&self->sound, self->status.state == STATE_RUNNING,
+                           self->start.claimed, ops, ctx);
+    spin_unlock_bh(&self->status_lock);
+  }
+  spin_unlock_bh(&sound_engine_lock);
+  return ret;
+}
+
+void cnc_sound_end(void *ctx, bool cut)
+{
+  struct cnc *self;
+  spin_lock_bh(&sound_engine_lock);
+  self = sound_engine;
+  if (self) {
+    spin_lock_bh(&self->status_lock);
+    sound_gate_end(&self->sound, ctx, cut);
+    spin_unlock_bh(&self->status_lock);
+  }
+  spin_unlock_bh(&sound_engine_lock);
+}
+
+
 int cnc_get_for_open(struct cnc *self)
 {
   int ret;
@@ -2340,6 +2398,9 @@ int cnc_probe(struct platform_device *pdev)
   /* Start the free-running laser-safety sampler now that the GPIOs are up. */
   hrtimer_start(&self->laser_sample_timer, laser_sample_interval_ktime, HRTIMER_MODE_REL_SOFT);
 
+  /* The engine is whole: a sound may ask it. */
+  cnc_sound_engine_set(self);
+
   dev_info(&pdev->dev, "%s: done", __func__);
   return 0;
 
@@ -2417,6 +2478,9 @@ void cnc_remove(struct platform_device *pdev)
   cnc_life_mark_gone(&self->life);
   spin_unlock(&self->life_lock);
   up_write(&self->fops_lock);
+  /* No sound outlives the engine that silences it: a playing one stops
+   * here, and none starts from here on. */
+  cnc_sound_engine_clear(self);
   dev_info(&pdev->dev, "%s: started", __func__);
   /* Detaching from the switch device leaves INTERLOCK_LATCH_RESET high. */
   cnc_interlock_unregister(&self->interlock);
